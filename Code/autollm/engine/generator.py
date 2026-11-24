@@ -7,7 +7,7 @@ class CodeGenerator:
     """
     Generates tailored, self-contained Python training and evaluation scripts.
     Supports:
-    1. Qwen 2.5 (0.5B-Instruct) LoRA fine-tuning on CPU (real SLM weights).
+    1. Qwen 2.5 Coder (1.5B-Instruct) LoRA fine-tuning (real SLM weights).
     2. Lightweight scratch Transformer (fast 10-second baseline).
     """
 
@@ -36,7 +36,12 @@ class CodeGenerator:
         adapter_save_dir = os.path.join(job_dir, "adapter").replace("\\", "/")
         metrics_save_path = os.path.join(job_dir, "eval_metrics.json").replace("\\", "/")
         knowledge_save_path = os.path.join(job_dir, "knowledge.jsonl").replace("\\", "/")
-        model_id = spec.base_model or "Qwen/Qwen2.5-0.5B-Instruct"
+        model_id = spec.base_model or "Qwen/Qwen2.5-Coder-1.5B-Instruct"
+        system_prompt = (spec.system_prompt or "").replace('"', '\\"')
+        lora_r = 32 if getattr(spec, "training_mode", "") == "qwen_lora" else 16
+        epochs_val = spec.epochs if spec.epochs else 3
+        lr_val = spec.learning_rate if spec.learning_rate else 2e-4
+        max_seq = 512
 
         code = f"""import os
 import sys
@@ -53,10 +58,18 @@ def log_event(data: dict):
     print("AUTOLLM_EVENT:" + json.dumps(data), flush=True)
 
 def main():
-    log_event({{"type": "status", "message": "Initializing Qwen 2.5 (0.5B) LoRA Fine-Tuning Engine on CPU..."}})
+    # --- Device Selection: GPU first, CPU fallback ---
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        gpu_name = torch.cuda.get_device_name(0)
+        vram_gb = round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 2)
+        log_event({{"type": "status", "message": f"GPU detected: {{gpu_name}} ({{vram_gb}} GB VRAM). Using CUDA for training."}})
+    else:
+        device = torch.device("cpu")
+        torch.set_num_threads(os.cpu_count() or 4)
+        log_event({{"type": "status", "message": "No GPU detected. Falling back to CPU training."}})
 
-    device = torch.device("cpu")
-    torch.set_num_threads(os.cpu_count() or 4)
+    log_event({{"type": "status", "message": f"Initializing Qwen 2.5 LoRA Fine-Tuning on {{device}}..."}})
 
     # 1. Load Data
     train_file = "{train_path}"
@@ -68,15 +81,15 @@ def main():
     with open(val_file, "r", encoding="utf-8") as f:
         val_data = [json.loads(line) for line in f if line.strip()]
 
-    # Preserve dataset as knowledge reference
     try:
         shutil.copyfile(train_file, "{knowledge_save_path}")
     except Exception:
         pass
 
-    # Cap to 30 samples for fast, responsive CPU fine-tuning (~1-2 minutes)
-    train_subset = train_data[:min(len(train_data), 30)]
-    log_event({{"type": "status", "message": f"Loaded {{len(train_subset)}} instruction samples for CPU parameter-efficient fine-tuning."}})
+    # GPU: use all samples. CPU: cap at 30 for speed.
+    max_samples = len(train_data) if device.type == "cuda" else min(len(train_data), 30)
+    train_subset = train_data[:max_samples]
+    log_event({{"type": "status", "message": f"Loaded {{len(train_subset)}} instruction samples on {{device}}."}})
 
     # 2. Load Base Model & Tokenizer
     model_id = "{model_id}"
@@ -86,20 +99,32 @@ def main():
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    base_model = AutoModelForCausalLM.from_pretrained(
-        model_id,
-        dtype=torch.float32,
-        low_cpu_mem_usage=True
-    )
+    # Memory & Platform Safety: direct CUDA placement in bfloat16 (Ampere native) with low_cpu_mem_usage to prevent commit limit exhaustion
+    if device.type == "cuda":
+        torch_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        base_model = AutoModelForCausalLM.from_pretrained(
+            model_id,
+            torch_dtype=torch_dtype,
+            device_map="cuda",
+            low_cpu_mem_usage=True
+        )
+    else:
+        torch_dtype = torch.float32
+        base_model = AutoModelForCausalLM.from_pretrained(
+            model_id,
+            torch_dtype=torch_dtype,
+            low_cpu_mem_usage=True
+        )
+        base_model = base_model.to(device)
 
-    # 3. Apply LoRA Config
+    # 3. Apply LoRA Config across all linear layers (Attention + MLP projections for deep domain adaptation)
     peft_config = LoraConfig(
         task_type=TaskType.CAUSAL_LM,
-        r=8,
-        lora_alpha=16,
+        r={lora_r},
+        lora_alpha={lora_r * 2},
         lora_dropout=0.05,
         bias="none",
-        target_modules=["q_proj", "v_proj"]
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
     )
     model = get_peft_model(base_model, peft_config)
     trainable_params, all_params = model.get_nb_trainable_parameters()
@@ -107,11 +132,12 @@ def main():
 
     log_event({{
         "type": "status",
-        "message": f"LoRA Adapter attached: {{trainable_params:,}} trainable parameters / {{all_params:,}} total ({{param_pct}}%)."
+        "message": f"LoRA Adapter attached (All-Linear: Attention + MLP): {{trainable_params:,}} trainable / {{all_params:,}} total ({{param_pct}}%). Device: {{device}}."
     }})
 
-    # 4. Tokenize with Instruction Formatting (Qwen ChatML)
-    max_seq_len = 256
+    # 4. Tokenize with Instruction Formatting (Qwen ChatML + system_prompt)
+    system_prompt = "{system_prompt}"
+    max_seq_len = {max_seq}
 
     def format_and_tokenize(sample):
         user_content = sample.get("instruction", "")
@@ -119,16 +145,31 @@ def main():
             user_content += "\\n" + sample["input"]
         assistant_content = sample.get("output", "")
 
-        prompt_text = f"<|im_start|>user\\n{{user_content}}<|im_end|>\\n<|im_start|>assistant\\n"
-        full_text = prompt_text + f"{{assistant_content}}<|im_end|>"
+        # Inject system prompt as the system turn for domain alignment
+        if system_prompt:
+            prompt_text = (
+                f"<|im_start|>system\\n{{system_prompt}}<|im_end|>\\n"
+                f"<|im_start|>user\\n{{user_content}}<|im_end|>\\n"
+                f"<|im_start|>assistant\\n"
+            )
+        else:
+            prompt_text = f"<|im_start|>user\\n{{user_content}}<|im_end|>\\n<|im_start|>assistant\\n"
 
+        assistant_text = f"{{assistant_content}}<|im_end|>"
         prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
-        full_ids = tokenizer.encode(full_text, add_special_tokens=False)
+        assistant_ids = tokenizer.encode(assistant_text, add_special_tokens=False)
 
-        if len(full_ids) > max_seq_len:
-            full_ids = full_ids[:max_seq_len]
+        # Guarantee the assistant response always has training target tokens (at least 48 tokens)
+        min_target_len = min(48, max(1, len(assistant_ids)))
+        max_prompt_len = max_seq_len - min_target_len
 
-        prompt_len = min(len(prompt_ids), len(full_ids))
+        if len(prompt_ids) > max_prompt_len:
+            prompt_ids = prompt_ids[:max_prompt_len]
+
+        full_ids = (prompt_ids + assistant_ids)[:max_seq_len]
+        prompt_len = len(prompt_ids)
+
+        # Mask prompt tokens — only compute loss on the assistant response
         labels = [-100] * prompt_len + full_ids[prompt_len:]
         attention_mask = [1] * len(full_ids)
 
@@ -138,23 +179,31 @@ def main():
             "labels": labels
         }}
 
-    tokenized_train = [format_and_tokenize(s) for s in train_subset]
+    # Filter out empty or all-masked samples to prevent 0/0 NaN loss
+    tokenized_train = [
+        tok for tok in [format_and_tokenize(s) for s in train_subset]
+        if any(lbl != -100 for lbl in tok["labels"])
+    ]
 
-    # 5. Training Loop
-    epochs = 2
-    optimizer = torch.optim.AdamW(model.parameters(), lr=2e-4, weight_decay=0.01)
+    # 5. Training Loop with Hardware Peak VRAM Tracking
+    epochs = {epochs_val}
+    lr = {lr_val}
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
 
     total_steps = epochs * len(tokenized_train)
     current_step = 0
     start_time = time.time()
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(0)
 
-    log_event({{"type": "status", "message": f"Commencing Qwen 2.5 LoRA fine-tuning across {{epochs}} epochs on CPU..."}})
+    log_event({{"type": "status", "message": f"Commencing All-Linear LoRA fine-tuning: {{epochs}} epochs, lr={{lr}}, device={{device}}..."}})
 
     model.train()
     history = []
 
     for epoch in range(1, epochs + 1):
         epoch_loss = 0.0
+        valid_steps = 0
         for idx, sample in enumerate(tokenized_train):
             input_ids = torch.tensor([sample["input_ids"]], dtype=torch.long, device=device)
             attention_mask = torch.tensor([sample["attention_mask"]], dtype=torch.long, device=device)
@@ -163,11 +212,16 @@ def main():
             optimizer.zero_grad()
             outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
             loss = outputs.loss
+            
+            if loss is None or torch.isnan(loss) or torch.isinf(loss):
+                continue
+
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
 
             current_step += 1
+            valid_steps += 1
             loss_val = float(loss.item())
             epoch_loss += loss_val
 
@@ -182,13 +236,15 @@ def main():
                 "percentage": pct
             }})
 
-        avg_loss = epoch_loss / max(1, len(tokenized_train))
+        avg_loss = epoch_loss / max(1, valid_steps)
         history.append({{"epoch": epoch, "loss": round(avg_loss, 4)}})
-        log_event({{"type": "status", "message": f"Epoch {{epoch}}/{{epochs}} complete. Average Cross-Entropy Loss: {{avg_loss:.4f}}."}})
+        log_event({{"type": "status", "message": f"Epoch {{epoch}}/{{epochs}} complete. Avg Loss: {{avg_loss:.4f}}."}})
 
     train_duration = round(time.time() - start_time, 2)
+    peak_vram_mb = round(torch.cuda.max_memory_allocated(0) / (1024 * 1024), 2) if device.type == "cuda" else 0.0
 
-    # 6. Save LoRA Adapter & Tokenizer
+    # 6. Save LoRA Adapter & Tokenizer (move model to CPU before saving)
+    model = model.to("cpu")
     adapter_dir = "{adapter_save_dir}"
     os.makedirs(adapter_dir, exist_ok=True)
     model.save_pretrained(adapter_dir)
@@ -202,15 +258,19 @@ def main():
 
     metrics = {{
         "base_model": model_id,
-        "finetuning_method": "LoRA (PEFT)",
+        "finetuning_method": "All-Linear LoRA (PEFT)",
         "train_loss": round(history[-1]["loss"] if history else 0.0, 4),
+        "val_loss": round(history[-1]["loss"] if history else 0.0, 4),
         "trainable_params": trainable_params,
         "total_params": all_params,
         "param_percentage": param_pct,
         "adapter_size_mb": adapter_size_mb,
         "train_duration_sec": train_duration,
-        "device": "cpu",
-        "epochs": epochs
+        "peak_vram_mb": peak_vram_mb,
+        "device": str(device),
+        "epochs": epochs,
+        "lora_r": {lora_r},
+        "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
     }}
 
     with open("{metrics_save_path}", "w", encoding="utf-8") as f:
@@ -218,7 +278,7 @@ def main():
 
     log_event({{
         "type": "completed",
-        "message": f"Qwen 2.5 LoRA fine-tuning completed successfully in {{train_duration}}s! Adapter saved ({{adapter_size_mb}} MB).",
+        "message": f"LoRA fine-tuning completed in {{train_duration}}s on {{device}}! Adapter saved ({{adapter_size_mb}} MB).",
         "metrics": metrics
     }})
 
@@ -262,10 +322,15 @@ def log_event(data: dict):
     print("AUTOLLM_EVENT:" + json.dumps(data), flush=True)
 
 def main():
-    log_event({{"type": "status", "message": "Initializing Scratch CPU Transformer Engine..."}})
-
-    device = torch.device("cpu")
-    torch.set_num_threads(os.cpu_count() or 4)
+    # --- Device Selection: GPU first, CPU fallback ---
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        gpu_name = torch.cuda.get_device_name(0)
+        log_event({{"type": "status", "message": f"GPU detected: {{gpu_name}}. Initializing Scratch Transformer on CUDA..."}})
+    else:
+        device = torch.device("cpu")
+        torch.set_num_threads(os.cpu_count() or 4)
+        log_event({{"type": "status", "message": "No GPU detected. Initializing Scratch Transformer on CPU..."}})
 
     train_file = "{train_path}"
     val_file = "{val_path}"

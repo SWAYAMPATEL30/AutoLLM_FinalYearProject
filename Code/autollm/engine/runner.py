@@ -19,6 +19,7 @@ class ScriptRunner:
     ) -> Dict[str, Any]:
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        env["TF_ENABLE_ONEDNN_OPTS"] = "0"
         # Ensure project root is in PYTHONPATH
         project_root = os.path.abspath(os.path.join(cwd, "..", ".."))
         env["PYTHONPATH"] = project_root + os.pathsep + env.get("PYTHONPATH", "")

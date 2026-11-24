@@ -7,16 +7,49 @@ from autollm.engine.scratch_transformer import MiniGPT, CharTokenizer
 
 class QwenInferenceEngine:
     """
-    Qwen 2.5 (0.5B-Instruct) Inference Engine with LoRA Adapter.
-    Generates authentic, high-quality neural language responses directly on CPU.
+    Qwen 2.5 Coder (1.5B-Instruct) Inference Engine with LoRA Adapter.
+    Generates authentic, high-quality neural language responses directly on GPU or CPU.
     """
-    def __init__(self, adapter_dir: str, base_model_id: str = "Qwen/Qwen2.5-0.5B-Instruct"):
+    def __init__(
+        self,
+        adapter_dir: str,
+        base_model_id: str = "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+        domain: str = "general",
+        system_prompt: Optional[str] = None
+    ):
         from transformers import AutoTokenizer, AutoModelForCausalLM
         from peft import PeftModel
 
         self.adapter_dir = adapter_dir
         self.base_model_id = base_model_id
-        self.device = torch.device("cpu")
+        self.domain = domain
+        self.system_prompt = system_prompt
+
+        # Load system_prompt from recipe.yaml if not provided
+        if not self.system_prompt:
+            search_paths = [
+                os.path.join(adapter_dir, "recipe.yaml"),
+                os.path.join(os.path.dirname(adapter_dir), "recipe.yaml"),
+                os.path.join(os.path.dirname(os.path.dirname(adapter_dir)), "recipe.yaml")
+            ]
+            for p in search_paths:
+                if os.path.exists(p):
+                    try:
+                        import yaml
+                        with open(p, "r", encoding="utf-8") as f:
+                            rec = yaml.safe_load(f)
+                            if rec and rec.get("system_prompt"):
+                                self.system_prompt = rec["system_prompt"]
+                                break
+                    except Exception:
+                        pass
+
+        if not self.system_prompt:
+            self.system_prompt = f"You are a helpful, authoritative domain expert in {self.domain.title()}."
+
+        # GPU first, CPU fallback
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        torch_dtype = torch.float16 if self.device.type == "cuda" else torch.float32
         
         self.tokenizer = AutoTokenizer.from_pretrained(
             adapter_dir if os.path.exists(os.path.join(adapter_dir, "tokenizer_config.json")) else base_model_id
@@ -26,9 +59,10 @@ class QwenInferenceEngine:
 
         base_model = AutoModelForCausalLM.from_pretrained(
             base_model_id,
-            dtype=torch.float32,
+            torch_dtype=torch_dtype,
             low_cpu_mem_usage=True
         )
+        base_model = base_model.to(self.device)
 
         if os.path.exists(adapter_dir) and (
             os.path.exists(os.path.join(adapter_dir, "adapter_model.safetensors")) or 
@@ -44,23 +78,34 @@ class QwenInferenceEngine:
 
         self.model.eval()
 
-    def generate_response(self, user_query: str, max_tokens: int = 150, temperature: float = 0.7) -> str:
-        messages = [{"role": "user", "content": user_query.strip()}]
+    def generate_response(self, user_query: str, max_tokens: int = 250, temperature: float = 0.35) -> str:
+        is_coding = any(k in self.domain.lower() for k in ["code", "programming", "python", "developer", "sql", "bug"])
+
+        sys_msg = self.system_prompt
+        # If domain is non-coding, explicitly instruct model not to emit code snippets
+        if not is_coding and "do not write code" not in sys_msg.lower():
+            sys_msg += " Provide direct, clinical and factual answers in natural language prose. Do NOT write programming code, scripts, or import statements unless the user explicitly asks for code."
+
+        messages = [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": user_query.strip()}
+        ]
         input_ids = self.tokenizer.apply_chat_template(
             messages,
             add_generation_prompt=True,
             return_tensors="pt"
-        )
-        attention_mask = torch.ones_like(input_ids)
+        ).to(self.device)
+        attention_mask = torch.ones_like(input_ids).to(self.device)
         with torch.no_grad():
             outputs = self.model.generate(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 max_new_tokens=max_tokens,
+                min_new_tokens=45,
                 do_sample=True,
                 temperature=temperature,
-                top_p=0.9,
-                repetition_penalty=1.1,
+                top_p=0.85,
+                repetition_penalty=1.15,
                 pad_token_id=self.tokenizer.pad_token_id
             )
         generated_tokens = outputs[0][input_ids.shape[1]:]
@@ -194,8 +239,8 @@ def get_inference_engine(job_dir: str, domain: str = "general"):
             os.path.exists(os.path.join(adapter_dir, "adapter_model.bin"))
         ):
             try:
-                print(f"[Inference] Initializing Qwen 2.5 LoRA neural engine from {adapter_dir}...")
-                return QwenInferenceEngine(adapter_dir=adapter_dir)
+                print(f"[Inference] Initializing Qwen 2.5 LoRA neural engine from {adapter_dir} (domain={domain})...")
+                return QwenInferenceEngine(adapter_dir=adapter_dir, domain=domain)
             except Exception as e:
                 print(f"Warning: Failed to load QwenInferenceEngine from {adapter_dir}: {e}. Falling back.")
 

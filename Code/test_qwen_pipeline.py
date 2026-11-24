@@ -12,7 +12,7 @@ def main():
     test_jobs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_qwen_jobs")
     os.makedirs(test_jobs_dir, exist_ok=True)
 
-    orchestrator = AutoLLMOrchestrator(base_jobs_dir=test_jobs_dir, force_cpu=True)
+    orchestrator = AutoLLMOrchestrator(base_jobs_dir=test_jobs_dir, force_cpu=False)
 
     prompt = "Create an agriculture farming expert model that diagnoses crop diseases and gives farming advice"
 

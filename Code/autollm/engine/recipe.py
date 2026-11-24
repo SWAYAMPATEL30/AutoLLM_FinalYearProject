@@ -30,18 +30,18 @@ class RecipeBuilder:
             "system_prompt": spec.system_prompt or f"You are a specialized AI assistant in {spec.domain.title()}.",
             "model": {
                 "name": spec.base_model if is_qwen else "MiniGPT-Scratch",
-                "family": "Qwen2.5" if is_qwen else "Scratch Causal Transformer",
-                "size_parameters": "494M (0.5B)" if is_qwen else "833K",
-                "quantization": "FP32 / CPU-Optimized",
+                "family": "Qwen2.5-Coder" if is_qwen else "Scratch Causal Transformer",
+                "size_parameters": "1.54B" if is_qwen else "833K",
+                "quantization": "FP16 (CUDA) / FP32 (CPU)",
                 "max_seq_len": spec.max_seq_len
             },
             "peft": {
                 "enabled": is_qwen,
-                "method": "LoRA (Low-Rank Adaptation)" if is_qwen else "None (Full Scratch Weights)",
-                "lora_r": 8 if is_qwen else None,
-                "lora_alpha": 16 if is_qwen else None,
+                "method": "All-Linear LoRA (Attention + MLP)" if is_qwen else "None (Full Scratch Weights)",
+                "lora_r": 32 if is_qwen else None,
+                "lora_alpha": 64 if is_qwen else None,
                 "lora_dropout": 0.05 if is_qwen else None,
-                "target_modules": ["q_proj", "v_proj"] if is_qwen else None
+                "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"] if is_qwen else None
             },
             "dataset": {
                 "name": dataset_spec.name,

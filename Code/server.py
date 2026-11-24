@@ -1,7 +1,11 @@
 import os
 import sys
+import json
 import uuid
+import gc
 import threading
+import torch
+import math
 from typing import Dict, Any, Optional, List
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
@@ -39,12 +43,13 @@ class BuildRequest(BaseModel):
     dataset_id: Optional[str] = None
     training_mode: Optional[str] = "qwen_lora"
     curation_mode: Optional[str] = "web_search"
+    epochs: Optional[int] = None
 
 class ChatRequest(BaseModel):
     job_id: str
     prompt: str
-    max_tokens: int = 150
-    temperature: float = 0.7
+    max_tokens: int = 250
+    temperature: float = 0.35
 
 @app.get("/", response_class=HTMLResponse)
 def get_dashboard():
@@ -59,9 +64,14 @@ def find_datasets(req: FindDatasetsRequest):
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt cannot be empty.")
 
-    orchestrator = AutoLLMOrchestrator(base_jobs_dir=JOBS_DIR, force_cpu=True)
+    orchestrator = AutoLLMOrchestrator(base_jobs_dir=JOBS_DIR, force_cpu=False)
     spec = orchestrator.parser.parse(req.prompt)
-    datasets = orchestrator.searcher.find_top_3_datasets(query=spec.dataset_query or "", domain=spec.domain)
+    datasets = orchestrator.searcher.find_top_3_datasets(
+        query=spec.dataset_query or "",
+        domain=spec.domain,
+        raw_prompt=req.prompt,
+        search_queries=spec.search_queries
+    )
 
     return {
         "domain": spec.domain,
@@ -75,9 +85,16 @@ def run_job_in_background(
     prompt: str,
     dataset_id: Optional[str] = None,
     training_mode: Optional[str] = "qwen_lora",
-    curation_mode: Optional[str] = "web_search"
+    curation_mode: Optional[str] = "web_search",
+    epochs: Optional[int] = None
 ):
-    orchestrator = AutoLLMOrchestrator(base_jobs_dir=JOBS_DIR, force_cpu=True)
+    # Free any active inference model from VRAM/RAM to ensure 100% hardware headroom for training
+    loaded_models.clear()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    orchestrator = AutoLLMOrchestrator(base_jobs_dir=JOBS_DIR, force_cpu=False)
 
     def on_progress(p: PipelineProgress):
         if job_id in jobs_state:
@@ -90,6 +107,7 @@ def run_job_in_background(
             chosen_dataset_id=dataset_id,
             training_mode=training_mode,
             curation_mode=curation_mode,
+            epochs=epochs,
             on_progress=on_progress
         )
         jobs_state[job_id]["result"] = result
@@ -114,6 +132,7 @@ def start_build(req: BuildRequest, background_tasks: BackgroundTasks):
         "dataset_id": req.dataset_id,
         "training_mode": req.training_mode or "qwen_lora",
         "curation_mode": req.curation_mode or "web_search",
+        "epochs": req.epochs,
         "status": "running",
         "progress": {
             "job_id": job_id,
@@ -131,7 +150,8 @@ def start_build(req: BuildRequest, background_tasks: BackgroundTasks):
         req.prompt,
         req.dataset_id,
         req.training_mode or "qwen_lora",
-        req.curation_mode or "web_search"
+        req.curation_mode or "web_search",
+        req.epochs
     )
     return {"job_id": job_id, "status": "started"}
 
@@ -158,6 +178,27 @@ def ensure_job_loaded(job_id: str):
                         metrics = json.load(f)
                 except Exception:
                     pass
+
+            domain = "general"
+            recipe_path = os.path.join(job_dir, "recipe.yaml")
+            if os.path.exists(recipe_path):
+                try:
+                    with open(recipe_path, "r", encoding="utf-8") as f:
+                        for line in f:
+                            if line.strip().startswith("domain:"):
+                                domain = line.strip().split("domain:")[1].strip()
+                                break
+                except Exception:
+                    pass
+
+            adapter_dir = os.path.join(export_dir, "adapter") if os.path.exists(os.path.join(export_dir, "adapter")) else os.path.join(job_dir, "adapter")
+            model_size_mb = 0.0
+            if os.path.exists(adapter_dir):
+                tot = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(adapter_dir) for f in fs)
+                model_size_mb = round(tot / (1024 * 1024), 2)
+            elif os.path.exists(os.path.join(export_dir, "model.pt")):
+                model_size_mb = round(os.path.getsize(os.path.join(export_dir, "model.pt")) / (1024 * 1024), 2)
+
             jobs_state[job_id] = {
                 "job_id": job_id,
                 "status": "completed",
@@ -171,18 +212,32 @@ def ensure_job_loaded(job_id: str):
                 "result": {
                     "job_id": job_id,
                     "status": "success",
-                    "spec": {"domain": "finance"},
-                    "package": {"model_dir": export_dir if os.path.exists(export_dir) else job_dir},
+                    "spec": {"domain": domain},
+                    "package": {
+                        "model_dir": export_dir if os.path.exists(export_dir) else job_dir,
+                        "model_size_mb": model_size_mb
+                    },
                     "metrics": metrics
                 }
             }
+
+def sanitize_for_json(obj):
+    if isinstance(obj, float):
+        if math.isnan(obj) or math.isinf(obj):
+            return 0.0
+        return obj
+    elif isinstance(obj, dict):
+        return {k: sanitize_for_json(v) for k, v in obj.items()}
+    elif isinstance(obj, list):
+        return [sanitize_for_json(v) for v in obj]
+    return obj
 
 @app.get("/api/status/{job_id}")
 def get_status(job_id: str):
     ensure_job_loaded(job_id)
     if job_id not in jobs_state:
         raise HTTPException(status_code=404, detail="Job not found.")
-    return jobs_state[job_id]
+    return sanitize_for_json(jobs_state[job_id])
 
 @app.post("/api/chat")
 def test_model(req: ChatRequest):
@@ -202,6 +257,11 @@ def test_model(req: ChatRequest):
     domain = res.get("spec", {}).get("domain", "general")
 
     if actual_job_id not in loaded_models:
+        # Keep only 1 active model in memory to prevent RAM/VRAM hoarding and Windows pagefile expansion
+        loaded_models.clear()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         loaded_models[actual_job_id] = get_inference_engine(job_dir, domain=domain)
 
     engine = loaded_models[actual_job_id]
@@ -327,12 +387,12 @@ def preview_synthetic_dataset(req: FindDatasetsRequest):
     from autollm.datasets.synthesizer import DatasetSynthesizer
     from autollm.intent.parser import IntentParser
 
-    parser = IntentParser(force_cpu=True)
+    parser = IntentParser(force_cpu=False)
     spec = parser.parse(req.prompt)
     system_prompt = DatasetSynthesizer.generate_system_prompt(spec.domain, spec.task_type.value, req.prompt)
-    generators = DatasetSynthesizer._get_domain_seed_generators(spec.domain, req.prompt, spec.task_type)
+    preview_samples = DatasetSynthesizer.generate_preview_samples(req.prompt, spec.domain, spec.task_type, count=3)
 
-    preview_items = [g(i).model_dump() for i, g in enumerate(generators[:6])]
+    preview_items = [s.model_dump() for s in preview_samples]
     return {
         "domain": spec.domain,
         "task_type": spec.task_type.value,

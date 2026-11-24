@@ -33,7 +33,7 @@ def main():
     print("=" * 75)
     print(f"User Prompt: '{args.prompt}'\n")
 
-    orchestrator = AutoLLMOrchestrator(base_jobs_dir=args.jobs_dir, force_cpu=True)
+    orchestrator = AutoLLMOrchestrator(base_jobs_dir=args.jobs_dir, force_cpu=False)
     spec = orchestrator.parser.parse(args.prompt)
 
     print(f"[*] Detected Domain: {spec.domain.upper()} | Task: {spec.task_type.value}")

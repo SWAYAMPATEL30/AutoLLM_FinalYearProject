@@ -9,7 +9,7 @@ class HardwareEstimator:
     Specifically configured for CPU-only training and inference efficiency.
     """
 
-    def __init__(self, force_cpu: bool = True):
+    def __init__(self, force_cpu: bool = False):
         self.force_cpu = force_cpu
 
     def inspect_system(self) -> HardwareEstimate:
@@ -24,8 +24,32 @@ class HardwareEstimator:
             device = DeviceType.CUDA
             cuda_vram = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3), 2)
 
-        # For CPU execution, tailor the parameter budget to avoid memory swapping
-        if device == DeviceType.CPU:
+        if device == DeviceType.CUDA:
+            # GPU path: budget based on VRAM
+            if cuda_vram >= 16:
+                max_params_m = 7000.0   # 7B models
+                est_time = 1.5
+                rec_quant = "BF16 / 4-bit QLoRA"
+            elif cuda_vram >= 8:
+                max_params_m = 3000.0   # 3B models
+                est_time = 2.0
+                rec_quant = "FP16 / 4-bit QLoRA"
+            elif cuda_vram >= 6:
+                max_params_m = 1500.0   # 1.5B models comfortably, 3B with LoRA
+                est_time = 2.5
+                rec_quant = "FP16 LoRA (q_proj, v_proj)"
+            else:
+                max_params_m = 500.0    # 0.5B models
+                est_time = 3.0
+                rec_quant = "FP16 LoRA"
+            gpu_name = torch.cuda.get_device_name(0)
+            notes = (
+                f"CUDA GPU Active: {gpu_name} ({cuda_vram} GB VRAM). "
+                f"GPU-accelerated training enabled. CPU fallback disabled. "
+                f"Recommended precision: {rec_quant}."
+            )
+        else:
+            # CPU fallback path
             if avail_ram_gb > 8:
                 max_params_m = 45.0
                 est_time = 2.5
@@ -37,15 +61,11 @@ class HardwareEstimator:
                 est_time = 1.0
             rec_quant = "PyTorch CPU Native (FP32) / Dynamic INT8"
             notes = (
-                f"CPU Engine Active. Detected {cpu_cores} cores and {avail_ram_gb} GB RAM. "
+                f"No GPU detected — CPU Fallback Active. "
+                f"Detected {cpu_cores} cores and {avail_ram_gb} GB RAM. "
                 f"Allocating lightweight mini-architecture (~{max_params_m}M params) "
-                f"for fast, smooth training on CPU without throttling."
+                f"for smooth training on CPU without throttling."
             )
-        else:
-            max_params_m = 500.0
-            est_time = 3.0
-            rec_quant = "4-bit QLoRA / GGUF Q4_K_M"
-            notes = f"CUDA GPU Active ({cuda_vram} GB VRAM). Hardware accelerated."
 
         return HardwareEstimate(
             device=device,

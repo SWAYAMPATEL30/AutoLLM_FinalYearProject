@@ -11,14 +11,32 @@ class DatasetFormatter:
 
     @staticmethod
     def normalize_sample(raw: Dict[str, Any]) -> InstructionSample:
-        # Check standard fields
-        instruction = raw.get("instruction") or raw.get("prompt") or raw.get("question") or raw.get("input_text") or ""
-        input_data = raw.get("input") or raw.get("context") or ""
-        output = raw.get("output") or raw.get("response") or raw.get("answer") or raw.get("completion") or raw.get("target_text") or ""
+        # Case-insensitive lookup dictionary
+        lower_dict = {str(k).lower().strip(): v for k, v in raw.items() if v is not None}
+
+        # Check standard fields across diverse domain schemas (healthcare, finance, coding, QA)
+        q_keys = [
+            "instruction", "prompt", "question", "patient_question", "patient", "query",
+            "input_text", "problem", "q", "user", "human", "text_input"
+        ]
+        context_keys = ["input", "context", "history", "background", "system"]
+        a_keys = [
+            "output", "response", "answer", "doctor_response", "doctor", "completion",
+            "target_text", "solution", "a", "assistant", "bot", "reply", "target"
+        ]
+
+        instruction = next((str(lower_dict[k]).strip() for k in q_keys if k in lower_dict and lower_dict[k] and str(lower_dict[k]).strip()), "")
+        input_data = next((str(lower_dict[k]).strip() for k in context_keys if k in lower_dict and lower_dict[k] and str(lower_dict[k]).strip() and lower_dict[k] != instruction), "")
+        output = next((str(lower_dict[k]).strip() for k in a_keys if k in lower_dict and lower_dict[k] and str(lower_dict[k]).strip() and lower_dict[k] != instruction), "")
+
+        # Clean xml/markdown wrappers like <answer>...</answer> or <response>...</response>
+        if output:
+            import re
+            output = re.sub(r'</?(?:answer|response|output|assistant)>', '', output).strip()
 
         # If it's a raw text corpus (like Shakespeare/poetry)
-        if not instruction and not output and "text" in raw:
-            full_text = raw["text"].strip()
+        if not instruction and not output and "text" in lower_dict:
+            full_text = str(lower_dict["text"]).strip()
             # Split into prompt & continuation
             parts = full_text.split("\n", 1)
             instruction = f"Continue the following passage: {parts[0][:100]}"

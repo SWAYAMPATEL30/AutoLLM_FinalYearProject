@@ -44,11 +44,13 @@ class PipelineSpec(BaseModel):
     target_device: DeviceType = DeviceType.CPU
     target_size_mb: float = 2048.0
     language: str = "English"
-    base_model: Optional[str] = "Qwen/Qwen2.5-0.5B-Instruct"
+    base_model: Optional[str] = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
     training_mode: str = "qwen_lora"
     curation_mode: DataCurationMode = DataCurationMode.WEB_SEARCH
     system_prompt: Optional[str] = None
     dataset_query: Optional[str] = None
+    search_queries: List[str] = Field(default_factory=list)
+    core_keywords: List[str] = Field(default_factory=list)
     epochs: int = 3
     batch_size: int = 4
     learning_rate: float = 3e-4
@@ -115,6 +117,13 @@ class EvaluationReport(BaseModel):
     improvement_delta_pct: float
     failure_reduction_rate_pct: float
     avg_latency_ms: float
+    perplexity: Optional[float] = None
+    rouge_l: Optional[float] = None
+    bert_score: Optional[float] = None
+    domain_fidelity_rate: Optional[float] = None
+    response_coherence: Optional[float] = None
+    domain_specific_metrics: Dict[str, Any] = Field(default_factory=dict)
+    resource_efficiency: Dict[str, Any] = Field(default_factory=dict)
     failure_modes: List[Dict[str, Any]] = Field(default_factory=list)
     samples: List[EvaluationSample] = Field(default_factory=list)
     summary: str = ""

@@ -82,7 +82,15 @@ class PackageBuilder:
             with open(metrics_dest, "r", encoding="utf-8") as f:
                 metrics = json.load(f)
 
-        model_size_mb = round(os.path.getsize(model_dest) / (1024 * 1024), 2) if os.path.exists(model_dest) else 0.0
+        if os.path.exists(model_dest):
+            model_size_mb = round(os.path.getsize(model_dest) / (1024 * 1024), 2)
+        elif os.path.exists(adapter_dest):
+            tot = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(adapter_dest) for f in fs)
+            model_size_mb = round(tot / (1024 * 1024), 2)
+        elif metrics.get("adapter_size_mb"):
+            model_size_mb = float(metrics["adapter_size_mb"])
+        else:
+            model_size_mb = 0.0
 
         # 6. Create ZIP archive
         zip_path = os.path.join(job_dir, f"autollm_model_{job_id}.zip")

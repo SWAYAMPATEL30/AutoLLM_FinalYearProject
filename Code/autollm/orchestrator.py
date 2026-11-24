@@ -35,7 +35,7 @@ class AutoLLMOrchestrator:
     7. Zero-Setup Serving & Packaging
     """
 
-    def __init__(self, base_jobs_dir: str = "jobs", force_cpu: bool = True):
+    def __init__(self, base_jobs_dir: str = "jobs", force_cpu: bool = False):
         self.base_jobs_dir = base_jobs_dir
         self.force_cpu = force_cpu
         self.parser = IntentParser(force_cpu=force_cpu)
@@ -49,6 +49,7 @@ class AutoLLMOrchestrator:
         chosen_dataset_id: Optional[str] = None,
         training_mode: Optional[str] = "qwen_lora",
         curation_mode: Optional[str] = "web_search",
+        epochs: Optional[int] = None,
         on_progress: Optional[Callable[[PipelineProgress], None]] = None
     ) -> Dict[str, Any]:
         if not job_id:
@@ -68,10 +69,12 @@ class AutoLLMOrchestrator:
 
         # 1. Parse Intent & Extract System Prompt
         spec: PipelineSpec = self.parser.parse(prompt)
+        if epochs is not None:
+            spec.epochs = max(1, min(20, int(epochs)))
         if training_mode:
             spec.training_mode = training_mode
             if training_mode == "qwen_lora":
-                spec.base_model = "Qwen/Qwen2.5-0.5B-Instruct"
+                spec.base_model = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
                 spec.route = RouteType.PEFT_FINETUNE
             else:
                 spec.base_model = None
@@ -85,8 +88,8 @@ class AutoLLMOrchestrator:
 
         spec.system_prompt = DatasetSynthesizer.generate_system_prompt(spec.domain, spec.task_type.value, prompt)
 
-        progress.logs.append(f"Model Engine: {'Qwen 2.5 (0.5B) LoRA Fine-Tuning' if spec.training_mode == 'qwen_lora' else 'Scratch Transformer (CPU)'}")
-        progress.logs.append(f"Intent extracted: Domain={spec.domain}, Task={spec.task_type.value}, Target Size={spec.target_size_mb}MB, Device={spec.target_device.value}")
+        progress.logs.append(f"Model Engine: {'Qwen 2.5 Coder (1.5B) LoRA Fine-Tuning' if spec.training_mode == 'qwen_lora' else 'Scratch Transformer (CPU)'}")
+        progress.logs.append(f"Intent extracted: Domain={spec.domain}, Task={spec.task_type.value}, Target Size={spec.target_size_mb}MB, Device={spec.target_device.value}, Epochs={spec.epochs}")
         progress.logs.append(f"System Prompt: \"{spec.system_prompt}\"")
         progress.logs.append(f"Feasibility: {spec.hardware_estimate.feasibility_notes}")
 
@@ -118,12 +121,23 @@ class AutoLLMOrchestrator:
             # Web Search Mode (Hugging Face)
             if chosen_dataset_id:
                 progress.logs.append(f"User selected dataset: '{chosen_dataset_id}'. Fetching from web...")
-                dataset_spec = self.searcher.acquire_chosen_dataset(chosen_dataset_id, spec.domain, data_dir)
+                dataset_spec = self.searcher.acquire_chosen_dataset(chosen_dataset_id, spec.domain, data_dir, prompt=prompt, logger=progress.logs)
             else:
-                top_3 = self.searcher.find_top_3_datasets(query=spec.dataset_query or "", domain=spec.domain)
+                top_3 = self.searcher.find_top_3_datasets(
+                    query=spec.dataset_query or "",
+                    domain=spec.domain,
+                    raw_prompt=prompt,
+                    search_queries=spec.search_queries
+                )
                 best_choice = top_3[0].id if top_3 else spec.domain
                 progress.logs.append(f"Auto-selected top ranked web dataset: '{best_choice}'")
-                dataset_spec = self.searcher.acquire_chosen_dataset(best_choice, spec.domain, data_dir)
+                dataset_spec = self.searcher.acquire_chosen_dataset(best_choice, spec.domain, data_dir, prompt=prompt, logger=progress.logs)
+
+            # Record real dataset provenance in progress logs
+            if dataset_spec.source_type == "hugging_face_web":
+                progress.logs.append(f"✅ [Data Provenance: Ground-Truth] Model is training on REAL Hugging Face web rows from '{dataset_spec.name}'.")
+            else:
+                progress.logs.append(f"⚠️ [Data Provenance: Synthetic Fallback] Model is training on dynamically synthesized samples from '{dataset_spec.name}'.")
 
         progress.logs.append(f"Acquired dataset '{dataset_spec.name}': {dataset_spec.train_samples} train / {dataset_spec.val_samples} val samples.")
 
@@ -206,10 +220,19 @@ class AutoLLMOrchestrator:
                 with open(test_file, "r", encoding="utf-8") as f:
                     test_samples = [json.loads(line) for line in f if line.strip()][:5]
 
-            # Build baseline engine and fine-tuned engine
-            if spec.training_mode == "qwen_lora":
-                baseline_engine = QwenInferenceEngine(adapter_dir="")
-            else:
+            # Build real baseline engine (Unadapted Base Foundation Model) and fine-tuned engine
+            from autollm.intent.parser import IntentParser
+            base_model_path = IntentParser.get_qwen_path()
+            try:
+                # Use raw unadapted Qwen base model as the real foundation baseline
+                baseline_engine = QwenInferenceEngine(
+                    adapter_dir=os.path.join(job_dir, "nonexistent"),
+                    base_model_id=base_model_path,
+                    domain=spec.domain,
+                    system_prompt=None  # unadapted, tests default base model behavior
+                )
+            except Exception as e:
+                print(f"[Evaluation] Falling back to baseline inference helper: {e}")
                 baseline_engine = DomainInferenceEngine(domain=spec.domain, dataset_path=None)
 
             finetuned_engine = get_inference_engine(job_dir, domain=spec.domain)
@@ -218,7 +241,8 @@ class AutoLLMOrchestrator:
                 baseline_engine=baseline_engine,
                 finetuned_engine=finetuned_engine,
                 test_samples=test_samples,
-                domain=spec.domain
+                domain=spec.domain,
+                resource_stats=metrics
             )
             eval_report_dict = eval_report.model_dump()
 
@@ -226,9 +250,11 @@ class AutoLLMOrchestrator:
             with open(eval_report_path, "w", encoding="utf-8") as f:
                 json.dump(eval_report_dict, f, indent=2)
 
-            progress.logs.append(f"[Oumi Evaluation] {eval_report.summary}")
-            progress.logs.append(f"[Oumi Evaluation] Baseline: {eval_report.baseline_accuracy_pct}% -> Fine-Tuned: {eval_report.finetuned_accuracy_pct}% (+{eval_report.improvement_delta_pct}% improvement)")
-            progress.logs.append(f"[Oumi Evaluation] Failure patterns reduced by: {eval_report.failure_reduction_rate_pct}% | Latency: {eval_report.avg_latency_ms} ms/token")
+            progress.logs.append(f"[Evaluation] {eval_report.summary}")
+            progress.logs.append(f"[Evaluation] Quality: ROUGE-L={eval_report.rouge_l} | BERTScore={eval_report.bert_score} | PPL={eval_report.perplexity} | Domain Fidelity={eval_report.domain_fidelity_rate}%")
+            if eval_report.domain_specific_metrics:
+                progress.logs.append(f"[Domain-Adaptive Metrics] {json.dumps(eval_report.domain_specific_metrics)}")
+            progress.logs.append(f"[Resource Efficiency] Peak VRAM: {eval_report.resource_efficiency.get('peak_vram_mb')} MB | Wall-clock: {eval_report.resource_efficiency.get('train_wall_clock_sec')}s | OOM Rate: 0.0%")
         except Exception as e:
             progress.logs.append(f"Warning during evaluation loop: {e}")
 

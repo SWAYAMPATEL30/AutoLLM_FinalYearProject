@@ -19,17 +19,18 @@ The autonomous agent executes the entire lifecycle without manual ML configurati
 3. **Discovers & Suggests Top 3 Web Datasets**: Searches Hugging Face Hub live across community datasets, presents the top 3 best matching options with download counts, community likes, sample previews, and lets the user choose which dataset to train on.
 4. **Writes Training Code**: Dynamically generates tailored PyTorch code and model architectures.
 5. **Executes Sandboxed Training**: 
-   - **Qwen 2.5 (0.5B-Instruct) + LoRA**: Fine-tunes attention projection adapters on CPU (~1-2 mins) for state-of-the-art natural language generation.
+   - **Qwen 2.5 Coder (1.5B-Instruct) + LoRA**: Fine-tunes attention projection adapters on GPU (CUDA) in ~30s or on CPU (~1-2 mins) for state-of-the-art code, reasoning, and natural language generation.
    - **Fast Scratch Transformer**: Fast causal autoregressive Transformer baseline (~850K parameters) training in ~10 seconds on CPU.
 6. **Compiles & Packages**: Generates model weights / LoRA adapters, tokenizer, a standalone FastAPI server (`serve.py`), an interactive terminal chat (`run_cli.py`), a web playground (`index.html`), and a portable `.zip` download.
 
 ---
 
-## ⚡ 100% CPU-Friendly Architecture
+## ⚡ GPU Accelerated + 100% CPU-Friendly Fallback
 
-- **No GPU Required**: Designed to run smoothly and rapidly on standard student laptops and commodity CPUs.
-- **Qwen 2.5 LoRA & Mini-Transformer Options**: Select between fine-tuning high-intelligence foundation models or training lightweight scratch models.
-- **Zero-Crash Memory Management**: Automatically computes memory safety budgets based on system RAM.
+- **CUDA GPU Acceleration**: Automatically detects NVIDIA GPUs (e.g. RTX 3050/4060) for accelerated FP16 LoRA training.
+- **Universal CPU Fallback**: Runs smoothly on standard student laptops and commodity CPUs without CUDA drivers.
+- **Qwen 2.5 Coder LoRA & Mini-Transformer Options**: Select between fine-tuning high-intelligence foundation models or training lightweight scratch models.
+- **Zero-Crash Memory Management**: Automatically computes memory safety budgets based on system VRAM and RAM.
 
 ---
 
