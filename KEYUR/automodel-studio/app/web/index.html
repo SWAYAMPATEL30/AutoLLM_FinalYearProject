@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoModel Studio — Autonomous AI Model Compiler</title>
+<style>
+:root {
+  --bg: #0d1117; --bg2: #161b22; --bg3: #1c2129; --border: #30363d;
+  --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --green: #3fb950;
+  --red: #f85149; --yellow: #d29922; --purple: #bc8cff;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; }
+header { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; background: var(--bg2); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 50; }
+header h1 { font-size: 1.15rem; font-weight: 600; }
+header h1 span { color: var(--accent); }
+.badge { display: inline-block; background: #1f6feb33; color: var(--accent); border-radius: 20px; padding: 2px 10px; font-size: .72rem; margin-left: 8px; vertical-align: middle; }
+.layout { display: grid; grid-template-columns: 400px 1fr; gap: 16px; padding: 16px 24px; max-width: 1700px; margin: 0 auto; }
+@media (max-width: 1100px) { .layout { grid-template-columns: 1fr; } }
+.card { background: var(--bg2); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+.card h2 { font-size: .95rem; margin-bottom: 12px; color: var(--text); display: flex; align-items: center; gap: 8px; }
+.card h2 .num { background: var(--accent); color: #0d1117; border-radius: 50%; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; font-size: .75rem; font-weight: 700; }
+label { display: block; font-size: .8rem; color: var(--muted); margin: 10px 0 5px; }
+textarea, input, select { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; font-size: .9rem; font-family: inherit; }
+textarea { min-height: 84px; resize: vertical; }
+select { cursor: pointer; }
+.dropzone { border: 2px dashed var(--border); border-radius: 10px; padding: 18px; text-align: center; color: var(--muted); font-size: .85rem; cursor: pointer; transition: all .15s; margin-top: 10px; }
+.dropzone.drag { border-color: var(--accent); background: #1f6feb11; color: var(--accent); }
+.filelist { margin-top: 8px; font-size: .8rem; }
+.filelist div { display: flex; justify-content: space-between; padding: 4px 8px; background: var(--bg); border-radius: 6px; margin-bottom: 4px; }
+.filelist button { background: none; border: none; color: var(--red); cursor: pointer; font-size: .8rem; }
+.btn { background: var(--green); color: #04121f; border: 0; border-radius: 8px; padding: 11px 20px; font-size: .95rem; font-weight: 600; cursor: pointer; width: 100%; margin-top: 14px; }
+.btn:hover { filter: brightness(1.1); }
+.btn:disabled { background: #21262d; color: var(--muted); cursor: wait; }
+.btn.secondary { background: var(--bg3); color: var(--text); border: 1px solid var(--border); }
+/* Stepper */
+.stepper { display: flex; gap: 4px; margin-bottom: 14px; }
+.step { flex: 1; text-align: center; padding: 8px 4px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; font-size: .72rem; color: var(--muted); position: relative; }
+.step.active { border-color: var(--accent); color: var(--accent); background: #1f6feb18; }
+.step.done { border-color: var(--green); color: var(--green); background: #23863618; }
+.step .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; margin: 0 auto 4px; }
+/* Terminal */
+.terminal { background: #010409; border: 1px solid var(--border); border-radius: 8px; padding: 12px; height: 300px; overflow-y: auto; font-family: 'Cascadia Code', Consolas, monospace; font-size: .78rem; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.terminal .line { color: #c9d1d9; }
+.terminal .line.error { color: var(--red); }
+.terminal .line.stage { color: var(--accent); font-weight: 600; }
+/* Loss curve */
+.chart-wrap { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+canvas { width: 100%; height: 220px; display: block; }
+/* Report */
+.report { font-size: .85rem; line-height: 1.6; }
+.report table { width: 100%; border-collapse: collapse; margin: 8px 0; }
+.report th, .report td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); font-size: .8rem; }
+.report th { color: var(--muted); font-weight: 500; }
+.kv { display: grid; grid-template-columns: 180px 1fr; gap: 3px 12px; font-size: .82rem; }
+.kv .k { color: var(--muted); }
+.tag { display: inline-block; padding: 1px 8px; border-radius: 12px; font-size: .72rem; margin: 1px 2px; }
+.tag.green { background: #23863633; color: var(--green); }
+.tag.blue { background: #1f6feb33; color: var(--accent); }
+.tag.purple { background: #bc8cff33; color: var(--purple); }
+.tag.yellow { background: #d2992233; color: var(--yellow); }
+/* Playground */
+.play-tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+.play-tab { padding: 7px 14px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); color: var(--muted); font-size: .82rem; cursor: pointer; }
+.play-tab.active { background: #1f6feb22; border-color: var(--accent); color: var(--accent); }
+.chat { max-height: 340px; overflow-y: auto; margin-bottom: 10px; }
+.msg { margin-bottom: 10px; padding: 10px 12px; border-radius: 10px; font-size: .85rem; max-width: 85%; white-space: pre-wrap; }
+.msg.user { background: #1f6feb22; border: 1px solid #1f6feb55; margin-left: auto; }
+.msg.assistant { background: var(--bg3); border: 1px solid var(--border); }
+.msg .meta { font-size: .7rem; color: var(--muted); margin-top: 6px; }
+.cite { font-size: .72rem; color: var(--accent); margin-top: 4px; }
+.compare { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+@media (max-width: 800px) { .compare { grid-template-columns: 1fr; } }
+.compare .col { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: .82rem; }
+.compare .col h4 { font-size: .78rem; color: var(--muted); margin-bottom: 6px; }
+.dl-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.dl-row a { flex: 1; text-align: center; padding: 9px; border-radius: 8px; background: var(--bg3); border: 1px solid var(--border); color: var(--accent); text-decoration: none; font-size: .82rem; }
+.dl-row a:hover { border-color: var(--accent); }
+.hidden { display: none !important; }
+.status-pill { padding: 3px 12px; border-radius: 14px; font-size: .75rem; font-weight: 600; }
+.status-pill.queued, .status-pill.running { background: #d2992233; color: var(--yellow); }
+.status-pill.completed { background: #23863633; color: var(--green); }
+.status-pill.failed { background: #f8514933; color: var(--red); }
+.job-row { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; background: var(--bg); border-radius: 8px; margin-bottom: 6px; cursor: pointer; font-size: .82rem; }
+.job-row:hover { border: 1px solid var(--accent); }
+.job-row .p { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>⚡ AutoModel <span>Studio</span> <span class="badge">Autonomous AI Model Compiler</span></h1>
+  <div id="hdr-status" style="font-size:.8rem;color:var(--muted)">idle</div>
+</header>
+<div class="layout">
+  <!-- LEFT COLUMN: input -->
+  <div>
+    <div class="card">
+      <h2><span class="num">1</span> Prompt &amp; Inputs</h2>
+      <label>Plain-English prompt</label>
+      <textarea id="prompt" placeholder="e.g. Analyze this CSV and build the best model to predict whether a person has diabetes."></textarea>
+      <label>Mode</label>
+      <select id="mode">
+        <option value="">Auto (Recommended)</option>
+        <option value="classical_ml">Classical ML</option>
+        <option value="from_scratch">From Scratch (No Pretrained Weights)</option>
+        <option value="qwen_lora">Fine-Tune Qwen 2.5 (LoRA)</option>
+        <option value="rag">RAG (PDF/Docs)</option>
+        <option value="cloud_handoff">Cloud GPU Handoff (7B+ LLM)</option>
+      </select>
+      <div class="dropzone" id="dropzone">
+        📁 Drag &amp; drop files here or click to browse<br>
+        <span style="font-size:.72rem">.csv .jsonl .json .txt .pdf (multiple allowed)</span>
+        <input type="file" id="fileinput" multiple accept=".csv,.jsonl,.json,.txt,.pdf" class="hidden">
+      </div>
+      <div class="filelist" id="filelist"></div>
+      <button class="btn" id="build-btn" onclick="startBuild()">🚀 Build Model</button>
+    </div>
+    <div class="card">
+      <h2>📚 Model History</h2>
+      <div id="joblist"><span style="font-size:.8rem;color:var(--muted)">loading…</span></div>
+    </div>
+  </div>
+  <!-- RIGHT COLUMN: pipeline + results -->
+  <div>
+    <div class="card">
+      <h2><span class="num">2</span> Pipeline <span id="status-pill" class="status-pill hidden"></span></h2>
+      <div class="stepper" id="stepper"></div>
+      <div class="terminal" id="terminal"><span class="line">Waiting for a build…</span></div>
+    </div>
+    <div class="card">
+      <h2>📈 Train / Val Loss</h2>
+      <div class="chart-wrap"><canvas id="losschart" width="800" height="220"></canvas></div>
+    </div>
+    <div class="card hidden" id="report-card">
+      <h2>🧠 Dataset Profiling &amp; Decision Report</h2>
+      <div class="report" id="report"></div>
+    </div>
+    <div class="card hidden" id="metrics-card">
+      <h2>📊 Evaluation Metrics</h2>
+      <div class="report" id="metrics"></div>
+    </div>
+    <div class="card hidden" id="play-card">
+      <h2>🎮 Model Playground</h2>
+      <div class="play-tabs" id="play-tabs"></div>
+      <div id="play-body"></div>
+    </div>
+    <div class="card hidden" id="dl-card">
+      <h2>⬇️ Downloads</h2>
+      <div class="dl-row" id="dl-row"></div>
+    </div>
+  </div>
+</div>
+<script>
+const STAGES = ["intent","hardware","data","decision","train","package"];
+const STAGE_LABELS = {intent:"1. Intent (Qwen 2.5)",hardware:"2. Hardware Gate",data:"3. Data + Profiling",decision:"4. Decision",train:"5. Train",package:"6. Package + Docker"};
+let state = { jobId: null, ws: null, files: [], loss: [], stageIdx: -1, status: null, job: null, playMode: null };
+
+function $(id){ return document.getElementById(id); }
+function esc(s){ const d=document.createElement('div'); d.textContent=s==null?'':String(s); return d.innerHTML; }
+
+// ---- Stepper ----
+function renderStepper(){
+  const el = $('stepper'); el.innerHTML='';
+  STAGES.forEach((s,i)=>{
+    const d=document.createElement('div');
+    d.className='step'+(i<state.stageIdx?' done':(i===state.stageIdx?' active':''));
+    d.innerHTML=`<div class="dot"></div>${STAGE_LABELS[s]}`;
+    el.appendChild(d);
+  });
+}
+renderStepper();
+
+// ---- Terminal ----
+function termLine(text, cls){
+  const t=$('terminal');
+  const d=document.createElement('div');
+  d.className='line'+(cls?' '+cls:'');
+  d.textContent=text;
+  t.appendChild(d);
+  while(t.children.length>800) t.removeChild(t.firstChild);
+  t.scrollTop=t.scrollHeight;
+}
+function termReset(){ $('terminal').innerHTML=''; }
+
+// ---- File upload ----
+const dz=$('dropzone'), fi=$('fileinput');
+dz.onclick=()=>fi.click();
+dz.ondragover=e=>{e.preventDefault();dz.classList.add('drag');};
+dz.ondragleave=()=>dz.classList.remove('drag');
+dz.ondrop=e=>{e.preventDefault();dz.classList.remove('drag');addFiles(e.dataTransfer.files);};
+fi.onchange=()=>{addFiles(fi.files);fi.value='';};
+function addFiles(list){
+  for(const f of list){
+    if(!/\.(csv|jsonl|json|txt|pdf)$/i.test(f.name)) continue;
+    state.files.push(f);
+  }
+  renderFiles();
+}
+function renderFiles(){
+  const el=$('filelist'); el.innerHTML='';
+  state.files.forEach((f,i)=>{
+    const d=document.createElement('div');
+    d.innerHTML=`<span>📄 ${esc(f.name)} (${(f.size/1024).toFixed(1)} KB)</span>`;
+    const b=document.createElement('button'); b.textContent='✕';
+    b.onclick=()=>{state.files.splice(i,1);renderFiles();};
+    d.appendChild(b); el.appendChild(d);
+  });
+}
+
+// ---- Build ----
+async function startBuild(){
+  const prompt=$('prompt').value.trim();
+  if(!prompt){ alert('Please enter a prompt'); return; }
+  const btn=$('build-btn'); btn.disabled=true; btn.textContent='Building…';
+  termReset(); state.loss=[]; state.stageIdx=-1; renderStepper(); drawLoss();
+  ['report-card','metrics-card','play-card','dl-card'].forEach(id=>$(id).classList.add('hidden'));
+  try{
+    const fd=new FormData();
+    fd.append('prompt',prompt);
+    const mode=$('mode').value; if(mode) fd.append('mode',mode);
+    for(const f of state.files) fd.append('files',f);
+    const r=await fetch('/api/jobs',{method:'POST',body:fd});
+    if(!r.ok) throw new Error((await r.json()).detail||r.statusText);
+    const j=await r.json();
+    state.jobId=j.job_id;
+    termLine(`Job ${j.job_id} created — connecting to live stream…`,'stage');
+    connectWS(j.job_id);
+    loadJobs();
+  }catch(e){
+    termLine('Build failed: '+e,'error');
+    btn.disabled=false; btn.textContent='🚀 Build Model';
+  }
+}
+
+// ---- WebSocket live stream ----
+function connectWS(jobId){
+  if(state.ws) state.ws.close();
+  const proto=location.protocol==='https:'?'wss':'ws';
+  const ws=new WebSocket(`${proto}://${location.host}/ws/${jobId}`);
+  state.ws=ws;
+  ws.onmessage=(ev)=>{
+    const m=JSON.parse(ev.data);
+    if(m.type==='init'){
+      (m.data.logs||[]).forEach(l=>termLine(l, l.startsWith('[stage')||l.startsWith('====')?'stage':(l.includes('error')||l.includes('Error')?'error':'')));
+      state.loss=m.data.loss_curve||[]; drawLoss();
+      if(m.data.stage) setStage(m.data.stage);
+    } else if(m.type==='log'){
+      termLine(m.data, m.data.startsWith('[stage')||m.data.startsWith('====')?'stage':(m.data.includes('[error]')||m.data.includes('FAILED')?'error':''));
+    } else if(m.type==='stage'){
+      setStage(m.data.stage);
+    } else if(m.type==='loss'){
+      state.loss.push(m.data); drawLoss();
+    } else if(m.type==='ping'){
+      // keepalive
+    }
+  };
+  ws.onclose=()=>{ pollStatus(jobId); };
+  ws.onerror=()=>{ pollStatus(jobId); };
+}
+function setStage(name){
+  const i=STAGES.indexOf(name);
+  if(i>=0){ state.stageIdx=i; renderStepper(); }
+}
+// Fallback polling when WS is unavailable
+let pollTimer=null;
+async function pollStatus(jobId){
+  if(pollTimer) return;
+  pollTimer=setInterval(async()=>{
+    try{
+      const r=await fetch(`/api/status/${jobId}`);
+      if(!r.ok) return;
+      const s=await r.json();
+      if(s.stage) setStage(s.stage);
+      if(s.loss_curve && s.loss_curve.length!==state.loss.length){
+        state.loss=s.loss_curve; drawLoss();
+      }
+      if(s.status==='completed'||s.status==='failed'){
+        clearInterval(pollTimer); pollTimer=null;
+        finishJob(jobId, s);
+      }
+    }catch(e){}
+  }, 3000);
+}
+
+// ---- Loss chart (canvas) ----
+function drawLoss(){
+  const c=$('losschart'); const ctx=c.getContext('2d');
+  const W=c.width, H=c.height;
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle='#30363d'; ctx.lineWidth=1;
+  ctx.strokeRect(30,10,W-40,H-30);
+  const train=state.loss.filter(p=>p.kind==='train');
+  const val=state.loss.filter(p=>p.kind==='val');
+  const all=[...train,...val];
+  if(!all.length){ ctx.fillStyle='#8b949e'; ctx.font='13px sans-serif'; ctx.fillText('No loss data yet',W/2-50,H/2); return; }
+  const maxL=Math.max(...all.map(p=>p.loss))*1.1||1;
+  const maxE=Math.max(...all.map(p=>p.epoch),1);
+  const X=e=>30+(W-40)*(e-1)/(maxE||1);
+  const Y=l=>10+(H-30)*(1-l/maxL);
+  // gridlines
+  ctx.fillStyle='#8b949e'; ctx.font='10px monospace';
+  for(let g=0;g<=4;g++){ const l=maxL*g/4; ctx.fillText(l.toFixed(2),2,Y(l)+3); ctx.strokeStyle='#21262d'; ctx.beginPath(); ctx.moveTo(30,Y(l)); ctx.lineTo(W-10,Y(l)); ctx.stroke(); }
+  function plot(pts,color){
+    if(!pts.length) return;
+    ctx.strokeStyle=color; ctx.lineWidth=2; ctx.beginPath();
+    pts.forEach((p,i)=>{ const x=X(p.epoch),y=Y(p.loss); i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
+    ctx.stroke();
+    pts.forEach(p=>{ ctx.fillStyle=color; ctx.beginPath(); ctx.arc(X(p.epoch),Y(p.loss),3,0,7); ctx.fill(); });
+  }
+  plot(train,'#58a6ff'); plot(val,'#bc8cff');
+  ctx.fillStyle='#58a6ff'; ctx.fillText('● train',W-130,20);
+  ctx.fillStyle='#bc8cff'; ctx.fillText('● val',W-80,20);
+}
+
+// ---- Job completion: render report + metrics + playground + downloads ----
+async function finishJob(jobId, s){
+  $('build-btn').disabled=false; $('build-btn').textContent='🚀 Build Model';
+  const pill=$('status-pill');
+  pill.className='status-pill '+s.status; pill.textContent=s.status; pill.classList.remove('hidden');
+  $('hdr-status').textContent=`job ${jobId} — ${s.status}`;
+  if(s.status!=='completed') return;
+  renderReport(s); renderMetrics(s); renderPlayground(s); renderDownloads(jobId);
+  loadJobs();
+}
+function renderReport(s){
+  const el=$('report'); let h='';
+  const p=s.profile, d=s.decision, it=s.intent;
+  if(p){
+    h+=`<div class="kv">
+      <span class="k">Schema</span><span><span class="tag blue">${esc(p.schema)}</span></span>
+      <span class="k">Source</span><span>${esc(p.source)}</span>
+      <span class="k">Rows</span><span>${p.row_count} (train ${p.train_rows} / val ${p.val_rows} / test ${p.test_rows})</span>
+      <span class="k">Quality Score</span><span><b>${p.quality_score}/100</b></span>
+      <span class="k">Missing %</span><span>${p.missing_value_pct}%</span>
+      <span class="k">Duplicates</span><span>${p.duplicate_count} exact + ${p.near_duplicate_count} near</span>
+      <span class="k">Imbalance</span><span>${p.class_imbalance_ratio}:1</span>
+      <span class="k">Avg tokens</span><span>${p.avg_token_length}</span>
+    </div>`;
+    if(p.class_distribution&&Object.keys(p.class_distribution).length){
+      h+=`<div style="margin-top:8px">Class distribution: `+Object.entries(p.class_distribution).map(([k,v])=>`<span class="tag green">${esc(k)}: ${v}</span>`).join(' ')+`</div>`;
+    }
+    if(p.notes&&p.notes.length) h+=`<div style="margin-top:8px;font-size:.78rem;color:var(--muted)">• ${p.notes.map(esc).join('<br>• ')}</div>`;
+  }
+  if(d){
+    h+=`<h3 style="margin:14px 0 6px;font-size:.85rem">Decision → <span class="tag purple">${esc(d.track)}</span>${d.sub_mode?` <span class="tag yellow">${esc(d.sub_mode)}</span>`:''}</h3>`;
+    h+=`<div style="font-size:.82rem"><b>Model:</b> ${esc(d.model_name||'')}<br><b>Base:</b> ${esc(d.base_model||'n/a')}<br><b>Feasible local:</b> ${d.is_feasible_local?'✅ yes':'❌ no (cloud handoff)'}</div>`;
+    h+=`<div style="margin-top:6px;font-size:.8rem;color:var(--muted)">${d.reasons.map(r=>'• '+esc(r)).join('<br>')}</div>`;
+  }
+  if(it){
+    h+=`<div style="margin-top:10px;font-size:.78rem">Intent (source: ${esc(it.source)}): <span class="tag blue">${esc(it.task_type)}</span> <span class="tag blue">${esc(it.domain)}</span> ${it.target_size_mb?`<span class="tag yellow">≤${it.target_size_mb}MB</span>`:''}</div>`;
+  }
+  el.innerHTML=h; $('report-card').classList.remove('hidden');
+}
+function renderMetrics(s){
+  const el=$('metrics'); const m=s.metrics||{};
+  let h='';
+  if(m.baseline_vs_fine_tuned){
+    const b=m.baseline_vs_fine_tuned;
+    h+=`<table><tr><th>Metric</th><th>Baseline</th><th>Fine-Tuned</th><th>Δ</th></tr>
+    <tr><td>ROUGE-L</td><td>${b.baseline.rouge_l}</td><td>${b.fine_tuned.rouge_l}</td><td>${b.improvement.rouge_l_delta}</td></tr>
+    <tr><td>Perplexity</td><td>${b.baseline.perplexity}</td><td>${b.fine_tuned.perplexity}</td><td>${b.improvement.perplexity_delta}</td></tr>
+    <tr><td>Coherence</td><td>${b.baseline.coherence}</td><td>${b.fine_tuned.coherence}</td><td>${b.improvement.coherence_delta}</td></tr>
+    <tr><td>Domain Fidelity</td><td>${b.baseline.domain_fidelity_rate}</td><td>${b.fine_tuned.domain_fidelity_rate}</td><td>${b.improvement.dfr_delta}</td></tr>
+    <tr><td>Token Latency (ms/tok)</td><td>${b.baseline.token_latency_ms}</td><td>${b.fine_tuned.token_latency_ms}</td><td>—</td></tr>
+    <tr><td>Failure Mode Resolution</td><td colspan="3">${b.improvement.failure_mode_resolution}</td></tr></table>`;
+  }
+  const flat={};
+  for(const [k,v] of Object.entries(m)){ if(typeof v==='number'||typeof v==='string') flat[k]=v; }
+  if(Object.keys(flat).length){
+    h+=`<div class="kv" style="margin-top:8px">`+Object.entries(flat).map(([k,v])=>`<span class="k">${esc(k)}</span><span>${esc(v)}</span>`).join('')+`</div>`;
+  }
+  if(m.feature_importance){
+    h+=`<div style="margin-top:8px;font-size:.8rem"><b>Top features:</b> `+Object.entries(m.feature_importance).slice(0,8).map(([k,v])=>`<span class="tag green">${esc(k)} ${v}</span>`).join(' ')+`</div>`;
+  }
+  if(m.verification){
+    const v=m.verification;
+    h+=`<div style="margin-top:10px;font-size:.8rem"><b>Verification:</b><br>${(v.verification||[]).map(esc).join('<br>')}</div>`;
+  }
+  el.innerHTML=h||'<span style="color:var(--muted)">no metrics</span>';
+  $('metrics-card').classList.remove('hidden');
+}
+
+// ---- Playground ----
+function renderPlayground(s){
+  const d=s.decision; if(!d) return;
+  const tabs=$('play-tabs'); tabs.innerHTML='';
+  const body=$('play-body');
+  const track=d.track;
+  let modes=[];
+  if(track==='qwen_lora') modes=[['chat','Chat'],['compare','Base vs Fine-Tuned']];
+  else if(track==='classical_ml') modes=[['tabular','Tabular Tester']];
+  else if(track==='rag_pipeline') modes=[['chat','Document QA (cited)']];
+  else if(track==='from_scratch') modes=[['chat', d.sub_mode==='pure_code'?'Grounded QA':'Scratch SLM Chat']];
+  else if(track==='llm_cloud_handoff') modes=[];
+  if(!modes.length){ $('play-card').classList.add('hidden'); return; }
+  state.playMode=modes[0][0];
+  modes.forEach(([id,label],i)=>{
+    const b=document.createElement('div');
+    b.className='play-tab'+(i===0?' active':''); b.textContent=label;
+    b.onclick=()=>{ document.querySelectorAll('.play-tab').forEach(x=>x.classList.remove('active')); b.classList.add('active'); state.playMode=id; renderPlayBody(s); };
+    tabs.appendChild(b);
+  });
+  renderPlayBody(s);
+  $('play-card').classList.remove('hidden');
+}
+function renderPlayBody(s){
+  const body=$('play-body'); const d=s.decision; const jobId=state.jobId;
+  if(state.playMode==='tabular'){
+    const m=s.metrics||{};
+    const feats=(s.profile&&s.profile.target_column)?Object.keys((s.metrics&&s.metrics.feature_importance)||{}):[];
+    body.innerHTML=`<label>Features (JSON or key=value pairs)</label>
+      <textarea id="tab-in" placeholder='{"glucose": 148, "bmi": 33.6, "age": 42, "blood_pressure": 75, "insulin": 0}'></textarea>
+      <button class="btn" onclick="runTabular('${jobId}')">Predict</button>
+      <pre id="tab-out" style="margin-top:10px">—</pre>`;
+  } else if(state.playMode==='compare'){
+    body.innerHTML=`<label>Question</label>
+      <input id="cmp-in" placeholder="e.g. What are the symptoms of type 2 diabetes?">
+      <button class="btn" onclick="runCompare('${jobId}')">Compare Base vs Fine-Tuned</button>
+      <div class="compare" id="cmp-out" style="margin-top:12px"></div>`;
+  } else { // chat
+    body.innerHTML=`<div class="chat" id="chat"></div>
+      <div style="display:flex;gap:8px">
+        <input id="chat-in" placeholder="Ask the model…" onkeydown="if(event.key==='Enter')runChat('${jobId}')">
+        <button class="btn" style="width:auto;margin:0" onclick="runChat('${jobId}')">Send</button>
+      </div>`;
+  }
+}
+function chatAdd(role,text,meta){
+  const c=$('chat'); const d=document.createElement('div');
+  d.className='msg '+role; d.textContent=text;
+  if(meta){ const m=document.createElement('div'); m.className='meta'; m.innerHTML=meta; d.appendChild(m); }
+  c.appendChild(d); c.scrollTop=c.scrollHeight;
+}
+async function runChat(jobId){
+  const inp=$('chat-in'); const q=inp.value.trim(); if(!q) return;
+  inp.value=''; chatAdd('user',q);
+  chatAdd('assistant','…');
+  const msgs=$('chat').querySelectorAll('.msg'); const last=msgs[msgs.length-1];
+  try{
+    const r=await fetch('/api/jobs/'+jobId+'/proxy/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:q})});
+    const d=await r.json();
+    last.textContent=d.response||JSON.stringify(d);
+    let meta='';
+    if(d.citations&&d.citations.length) meta=d.citations.map(c=>`<div class="cite">📎 ${esc(c.source)}: ${esc(c.excerpt||'').slice(0,80)}</div>`).join('');
+    if(d.latency_ms) meta+=`<div class="cite">⏱ ${d.latency_ms} ms</div>`;
+    if(meta){ const m=document.createElement('div'); m.className='meta'; m.innerHTML=meta; last.appendChild(m); }
+  }catch(e){ last.textContent='Error: '+e; }
+}
+async function runTabular(jobId){
+  const raw=$('tab-in').value.trim(); const out=$('tab-out'); out.textContent='…';
+  let features;
+  try{ features=JSON.parse(raw); }
+  catch(e){
+    features={};
+    raw.split(',').forEach(kv=>{ const [k,v]=kv.split('=').map(x=>x.trim()); if(k){ const n=Number(v); features[k]=isNaN(n)?v:n; } });
+  }
+  try{
+    const r=await fetch('/api/jobs/'+jobId+'/proxy/predict',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({features})});
+    out.textContent=JSON.stringify(await r.json(),null,2);
+  }catch(e){ out.textContent='Error: '+e; }
+}
+async function runCompare(jobId){
+  const q=$('cmp-in').value.trim(); if(!q) return;
+  const out=$('cmp-out'); out.innerHTML='<div class="col">Running…</div>';
+  try{
+    const r=await fetch('/api/jobs/'+jobId+'/proxy/compare',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:q})});
+    const d=await r.json();
+    out.innerHTML=`<div class="col"><h4>🔵 Base model (no adapter)</h4>${esc(d.baseline||'')}<div class="cite">⏱ ${d.baseline_ms||'?'} ms</div></div>
+    <div class="col"><h4>🟣 Fine-tuned (LoRA)</h4>${esc(d.fine_tuned||'')}<div class="cite">⏱ ${d.fine_tuned_ms||'?'} ms</div></div>`;
+  }catch(e){ out.innerHTML='<div class="col">Error: '+esc(e)+'</div>'; }
+}
+
+// ---- Downloads ----
+function renderDownloads(jobId){
+  const row=$('dl-row'); row.innerHTML='';
+  const items=[
+    ['📦 Standalone .zip bundle',`/api/jobs/${jobId}/download`],
+    ['📜 recipe.yaml',`/api/jobs/${jobId}/recipe`],
+    ['📊 eval_report.json',`/api/jobs/${jobId}/eval`],
+    ['🐳 Docker bundle (in zip)',`/api/jobs/${jobId}/download`],
+  ];
+  items.forEach(([label,href])=>{
+    const a=document.createElement('a'); a.href=href; a.textContent=label; a.download='';
+    row.appendChild(a);
+  });
+  $('dl-card').classList.remove('hidden');
+}
+
+// ---- Job history ----
+async function loadJobs(){
+  try{
+    const r=await fetch('/api/jobs'); const d=await r.json();
+    const el=$('joblist');
+    if(!d.jobs.length){ el.innerHTML='<span style="font-size:.8rem;color:var(--muted)">no jobs yet</span>'; return; }
+    el.innerHTML='';
+    d.jobs.slice(0,12).forEach(j=>{
+      const row=document.createElement('div'); row.className='job-row';
+      const dec=j.decision?j.decision.track:'—';
+      row.innerHTML=`<span class="p">${esc(j.prompt)}</span><span><span class="status-pill ${j.status}">${j.status}</span> <span class="tag purple">${esc(dec)}</span></span>`;
+      row.onclick=()=>openJob(j.job_id);
+      el.appendChild(row);
+    });
+  }catch(e){}
+}
+async function openJob(jobId){
+  state.jobId=jobId;
+  const r=await fetch(`/api/status/${jobId}`); const s=await r.json();
+  termReset();
+  (s.logs||[]).forEach(l=>termLine(l, l.startsWith('[stage')||l.startsWith('====')?'stage':''));
+  state.loss=s.loss_curve||[]; drawLoss();
+  if(s.stage) setStage(s.stage);
+  const pill=$('status-pill'); pill.className='status-pill '+s.status; pill.textContent=s.status; pill.classList.remove('hidden');
+  if(s.status==='completed'){ renderReport(s); renderMetrics(s); renderPlayground(s); renderDownloads(jobId); }
+}
+loadJobs();
+</script>
+</body>
+</html>
