@@ -86,7 +86,20 @@ class Orchestrator:
         if self.uploaded_files:
             primary = self.uploaded_files[0]
             self.log(f"[data] using uploaded file: {primary.name}")
-            self.profile = profile_dataset(primary, source="upload", log=self.log)
+            self.profile = profile_dataset(
+                primary,
+                source="upload",
+                prompt=self.prompt,
+                target_hint=self.intent.target_column,
+                drop_hints=self.intent.drop_columns,
+                log=self.log,
+            )
+            if (self.profile.target_column
+                    and self.profile.columns.get(self.profile.target_column) == "categorical"
+                    and self.intent.task_type == "regression"):
+                self.intent.task_type = "classification"
+                job_registry.update_job(self.job_id, intent=self.intent.model_dump())
+                self.log(f"[data] reconciled intent task_type -> classification (target '{self.profile.target_column}' is categorical)")
             self._save_splits()
             job_registry.update_job(self.job_id, profile=self.profile.to_dict())
             return
@@ -124,7 +137,9 @@ class Orchestrator:
             return
         if self.profile.schema in ("TABULAR_NUMERIC_CATEGORICAL", "INSTRUCTION_QA"):
             df = load_table(Path(self.profile.path))
-            save_splits(self.profile, df, self.profile.target_column, self.job_dir, log=self.log)
+            task_type = self.intent.task_type if self.intent else None
+            save_splits(self.profile, df, self.profile.target_column, self.job_dir,
+                        log=self.log, task_type=task_type)
             job_registry.update_job(self.job_id, profile=self.profile.to_dict())
 
     def stage_decision(self) -> None:
@@ -170,6 +185,13 @@ class Orchestrator:
             self.track_result = run_cloud(self.job_dir, self.profile, self.intent,
                                           self.hardware, log=self.log)
             self._collect_cloud_artifacts()
+        elif track == "autonomous_codegen":
+            from .tracks.autonomous_codegen import run as run_codegen
+            self.track_result = run_codegen(
+                self.job_dir, self.profile, self.intent,
+                self.hardware, prompt=self.prompt, log=self.log,
+            )
+            self._collect_autonomous_artifacts()
         else:
             raise RuntimeError(f"unknown track: {track}")
 
@@ -252,6 +274,21 @@ class Orchestrator:
             "hardware": self.hardware.to_dict(),
         }
 
+    def _collect_autonomous_artifacts(self) -> None:
+        r = self.track_result
+        self.metrics = dict(r.metrics)
+        self.metrics["repair_history"] = r.repair_history
+        self.artifacts = {
+            "files": r.model_files,
+            "codegen_model": r.metrics.get("codegen_model"),
+            "sample_features": r.sample_payload,
+            "target_column": self.profile.target_column if self.profile else None,
+            "feature_columns": self.profile.feature_columns if self.profile else [],
+            "feature_types": {c: self.profile.columns.get(c, "numeric")
+                              for c in (self.profile.feature_columns or [])} if self.profile else {},
+            "hardware": self.hardware.to_dict(),
+        }
+
     def _collect_cloud_artifacts(self) -> None:
         r = self.track_result
         self.metrics = dict(r.metrics)
@@ -307,6 +344,8 @@ class Orchestrator:
             eval_samples = self.track_result.sample_qa
         elif track == "from_scratch" and self.decision.sub_mode == "pure_code":
             eval_samples = [self.track_result.get("self_test", {})]
+        elif track == "autonomous_codegen":
+            eval_samples = [{"sample_payload": self.track_result.sample_payload, "prediction": self.track_result.sample_prediction}]
 
         self.artifacts["eval_samples"] = eval_samples
         job_registry.update_job(self.job_id, metrics=self.metrics)

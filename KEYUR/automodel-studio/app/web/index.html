@@ -107,6 +107,7 @@ canvas { width: 100%; height: 220px; display: block; }
         <option value="qwen_lora">Fine-Tune Qwen 2.5 (LoRA)</option>
         <option value="rag">RAG (PDF/Docs)</option>
         <option value="cloud_handoff">Cloud GPU Handoff (7B+ LLM)</option>
+        <option value="autonomous_codegen">Autonomous Code-Gen (7B + Self-Repair)</option>
       </select>
       <div class="dropzone" id="dropzone">
         📁 Drag &amp; drop files here or click to browse<br>
@@ -257,6 +258,7 @@ function connectWS(jobId){
   };
   ws.onclose=()=>{ pollStatus(jobId); };
   ws.onerror=()=>{ pollStatus(jobId); };
+  pollStatus(jobId);
 }
 function setStage(name){
   const i=STAGES.indexOf(name);
@@ -392,6 +394,7 @@ function renderPlayground(s){
   else if(track==='classical_ml') modes=[['tabular','Tabular Tester']];
   else if(track==='rag_pipeline') modes=[['chat','Document QA (cited)']];
   else if(track==='from_scratch') modes=[['chat', d.sub_mode==='pure_code'?'Grounded QA':'Scratch SLM Chat']];
+  else if(track==='autonomous_codegen') modes=[['tabular','Predict / JSON Tester'],['chat','Prompt Tester']];
   else if(track==='llm_cloud_handoff') modes=[];
   if(!modes.length){ $('play-card').classList.add('hidden'); return; }
   state.playMode=modes[0][0];

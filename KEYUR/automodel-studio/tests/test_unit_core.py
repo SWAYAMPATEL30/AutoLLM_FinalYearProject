@@ -11,7 +11,8 @@ from app.core.analyzer import (estimate_tokens, load_table, profile_dataset,
                                split_dataset)
 from app.core.decision_engine import decide
 from app.core.hardware_calc import estimate_hardware, is_feasible_local
-from app.core.intent_parser import Intent, parse_intent_rules
+from app.core.intent_parser import (Intent, extract_schema_targets,
+                                    match_column_in_prompt, parse_intent_rules)
 from app.core.job_registry import create_job, get_job, list_jobs, new_job_id
 from app.core.llm_worker import SYSTEM_PROMPT  # standalone worker sanity
 from app.package_builder import validate_dockerfile
@@ -233,3 +234,213 @@ class TestJobRegistry:
         assert job["prompt"] == "test prompt"
         assert job["status"] == "queued"
         assert jid in [j["job_id"] for j in list_jobs()]
+
+
+# ---------------------------------------------------------------------------
+# Schema grounding + Autonomous Code-Gen
+# ---------------------------------------------------------------------------
+
+
+class TestAutonomousCodeGen:
+    def test_match_column_and_fallback_grounding(self, tmp_path, monkeypatch):
+        from app.core import ollama_client
+        monkeypatch.setattr(ollama_client, "is_ollama_available", lambda: False)
+
+        cols = ["CustomerID", "Age", "Amount", "ItemPurchased"]
+        assert match_column_in_prompt(
+            "build a model to predict itempurchased from customer data", cols
+        ) == "ItemPurchased"
+
+        target, drops, _ = extract_schema_targets(
+            "predict itempurchased for each customer",
+            {"CustomerID": "numeric", "Age": "numeric", "Amount": "numeric", "ItemPurchased": "categorical"},
+            [{"CustomerID": 1001 + i, "Age": 20 + i, "Amount": 50.0 + i, "ItemPurchased": "Shoes"} for i in range(5)],
+            {"CustomerID": 100, "Age": 15, "Amount": 80, "ItemPurchased": 5},
+            100,
+        )
+        assert target == "ItemPurchased"
+        assert "CustomerID" in drops
+
+        csv_path = tmp_path / "store.csv"
+        pd.DataFrame({
+            "CustomerID": [f"CUST-{1000+i}" for i in range(20)],
+            "Age": [20 + (i % 10) for i in range(20)],
+            "Amount": [10.0 + i for i in range(20)],
+            "ItemPurchased": ["Shirt" if i % 2 == 0 else "Shoes" for i in range(20)],
+        }).to_csv(csv_path, index=False)
+
+        prof = profile_dataset(csv_path, prompt="predict itempurchased", log=lambda s: None)
+        assert prof.target_column == "ItemPurchased"
+        assert "CustomerID" in prof.drop_columns
+        assert "CustomerID" not in prof.feature_columns
+
+    def test_decision_routes_to_autonomous_codegen(self, diabetes_csv):
+        p = profile_dataset(diabetes_csv, log=lambda s: None)
+        it = parse_intent_rules("predict diabetes", ["diabetes.csv"])
+        d_override = decide(it, p, _hw(), mode_override="autonomous_codegen", log=lambda s: None)
+        assert d_override.track == "autonomous_codegen"
+
+        it_cluster = parse_intent_rules("segment customers using k-means clustering", ["diabetes.csv"])
+        d_cluster = decide(it_cluster, p, _hw(), log=lambda s: None)
+        assert d_cluster.track == "autonomous_codegen"
+
+    def test_self_repair_loop_and_export(self, tmp_path, monkeypatch):
+        from app.core import ollama_client
+        from app.package_builder import build_export
+        from app.tracks import autonomous_codegen
+
+        csv_path = tmp_path / "mini.csv"
+        pd.DataFrame({
+            "f1": [0.1, 0.2, 0.8, 0.9, 0.15, 0.85, 0.05, 0.95],
+            "label": [0, 0, 1, 1, 0, 1, 0, 1],
+        }).to_csv(csv_path, index=False)
+        prof = profile_dataset(csv_path, prompt="predict label", log=lambda s: None)
+        it = parse_intent_rules("predict label", [str(csv_path)])
+
+        broken_reply = (
+            "```python\n"
+            "def build_and_train(train_df, val_df, feature_cols, target_col):\n"
+            "    raise ValueError('simulated training bug')\n"
+            "```\n"
+        )
+        repaired_reply = (
+            "```python\n"
+            "from sklearn.linear_model import LogisticRegression\n"
+            "from sklearn.pipeline import Pipeline\n"
+            "from sklearn.preprocessing import FunctionTransformer\n"
+            "def double_feat(df):\n"
+            "    out = df.copy()\n"
+            "    out['f1'] = out['f1'] * 2.0\n"
+            "    return out\n"
+            "def build_and_train(train_df, val_df, feature_cols, target_col):\n"
+            "    pipe = Pipeline([\n"
+            "        ('fe', FunctionTransformer(double_feat, validate=False)),\n"
+            "        ('clf', LogisticRegression()),\n"
+            "    ])\n"
+            "    pipe.fit(train_df[feature_cols], train_df[target_col])\n"
+            "    acc = float(pipe.score(val_df[feature_cols], val_df[target_col]))\n"
+            "    return pipe, {'accuracy': acc}\n"
+            "```\n"
+        )
+        calls = iter([broken_reply, repaired_reply])
+        monkeypatch.setattr(ollama_client, "is_ollama_available", lambda: True)
+        monkeypatch.setattr(ollama_client, "chat", lambda *a, **kw: next(calls))
+
+        job_dir = tmp_path / "job"
+        res = autonomous_codegen.run(job_dir, prof, it, _hw(), prompt="predict label", max_attempts=3, log=lambda s: None)
+        assert res.attempts == 2
+        assert res.repaired is True
+        assert len(res.repair_history) == 1
+        assert "simulated training bug" in res.repair_history[0]["error"]
+        assert "infer_custom.py" in res.model_files
+        assert "custom_model.py" in res.model_files
+        assert res.sample_prediction["prediction"] in (0, 1)
+
+        decision = decide(it, prof, _hw(), mode_override="autonomous_codegen", log=lambda s: None)
+        artifacts = {
+            "files": res.model_files,
+            "codegen_model": ollama_client.OLLAMA_MODEL,
+            "target_column": prof.target_column,
+            "feature_columns": prof.feature_columns,
+            "sample_features": res.sample_payload,
+        }
+        export_dir = build_export(
+            job_dir, "jobtest", "predict label", "autonomous_codegen", None,
+            decision, prof, res.metrics, artifacts, log=lambda s: None,
+        )
+        assert (export_dir / "serve.py").exists()
+        assert (export_dir / "run_cli.py").exists()
+        assert (export_dir / "infer_custom.py").exists()
+        assert (export_dir / "custom_model.py").exists()
+        assert (export_dir / "model_meta.json").exists()
+        meta = json.loads((export_dir / "model_meta.json").read_text(encoding="utf-8"))
+        assert meta["track"] == "autonomous_codegen"
+        assert meta["codegen_model"] == ollama_client.OLLAMA_MODEL
+
+    def test_drop_guard_and_no_regression_oversampling(self, tmp_path, monkeypatch):
+        from app.core import ollama_client
+        from app.core.analyzer import save_splits
+
+        # 1. Verify LLM trying to over-drop real features gets filtered to IDs only
+        monkeypatch.setattr("app.core.intent_parser.test_mode", lambda: False)
+        monkeypatch.setattr(ollama_client, "is_ollama_available", lambda: True)
+        monkeypatch.setattr(
+            ollama_client,
+            "chat",
+            lambda *a, **kw: json.dumps({
+                "target_column": "arr_delay",
+                "drop_columns": ["id", "dep_delay", "distance", "air_time", "carrier"],
+                "task_hint": "regression",
+            }),
+        )
+        t, drops, task = extract_schema_targets(
+            "predict arr_delay",
+            {"id": "numeric", "dep_delay": "numeric", "distance": "numeric", "air_time": "numeric", "carrier": "categorical", "arr_delay": "numeric"},
+            [],
+            {"id": 100, "dep_delay": 40, "distance": 30, "air_time": 45, "carrier": 5, "arr_delay": 55},
+            100,
+        )
+        assert t == "arr_delay"
+        assert drops == ["id"]
+        assert task == "regression"
+
+        # 2. Verify continuous numeric regression target is NOT oversampled
+        csv_path = tmp_path / "reg.csv"
+        df = pd.DataFrame({
+            "dep_delay": list(range(60)),
+            "distance": [100 + i * 5 for i in range(60)],
+            "arr_delay": [float(i) for i in range(55)] + [0.0, 0.0, 0.0, 0.0, 0.0],
+        })
+        df.to_csv(csv_path, index=False)
+        prof = profile_dataset(csv_path, prompt="predict arr_delay", log=lambda s: None)
+        assert prof.class_imbalance_ratio == 1.0
+        job_dir = tmp_path / "reg_job"
+        save_splits(prof, df, "arr_delay", job_dir, log=lambda s: None, task_type="regression")
+        assert prof.train_rows < 60  # never inflated by classification oversampling
+
+    def test_ollama_error_surfacing_and_timeout(self, tmp_path, monkeypatch):
+        import urllib.error
+        import urllib.request
+        from app.core import ollama_client
+        from app.tracks import autonomous_codegen
+
+        def raise_timeout(*args, **kwargs):
+            raise TimeoutError("timed out")
+
+        monkeypatch.setattr(urllib.request, "urlopen", raise_timeout)
+        assert ollama_client.chat([{"role": "user", "content": "hi"}], timeout=600) is None
+        assert "timed out after 600s" in (ollama_client.get_last_error() or "")
+
+        def raise_url_timeout(*args, **kwargs):
+            raise urllib.error.URLError(TimeoutError("The read operation timed out"))
+
+        monkeypatch.setattr(urllib.request, "urlopen", raise_url_timeout)
+        assert ollama_client.chat([{"role": "user", "content": "hi"}], timeout=600) is None
+        assert "timed out after 600s" in (ollama_client.get_last_error() or "")
+
+        def raise_http_err(*args, **kwargs):
+            raise urllib.error.HTTPError("http://127.0.0.1:11434/api/chat", 500, "Internal Server Error", {}, None)
+
+        monkeypatch.setattr(urllib.request, "urlopen", raise_http_err)
+        assert ollama_client.chat([{"role": "user", "content": "hi"}], timeout=600) is None
+        assert "Ollama HTTP 500" in (ollama_client.get_last_error() or "")
+
+        # autonomous_codegen surfaces Ollama's real timeout reason and passes timeout=600
+        seen_timeouts = []
+        monkeypatch.setattr(ollama_client, "is_ollama_available", lambda: True)
+
+        def fake_chat(*args, **kwargs):
+            seen_timeouts.append(kwargs.get("timeout"))
+            ollama_client._set_last_error("autollm-coder-7b timed out after 600s.")
+            return None
+
+        monkeypatch.setattr(ollama_client, "chat", fake_chat)
+
+        csv_path = tmp_path / "toy.csv"
+        pd.DataFrame({"x": [1, 2, 3, 4], "y": [0, 1, 0, 1]}).to_csv(csv_path, index=False)
+        prof = profile_dataset(csv_path, prompt="predict y", log=lambda s: None)
+        it = parse_intent_rules("predict y", [str(csv_path)])
+
+        with pytest.raises(RuntimeError, match="timed out after 600s"):
+            autonomous_codegen.run(tmp_path / "job_timeout", prof, it, _hw(), prompt="predict y", log=lambda s: None)
+        assert seen_timeouts == [600]

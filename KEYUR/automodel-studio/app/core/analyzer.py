@@ -48,6 +48,7 @@ class DatasetProfile:
     columns: dict[str, str] = field(default_factory=dict)  # name -> type
     target_column: Optional[str] = None
     feature_columns: list[str] = field(default_factory=list)
+    drop_columns: list[str] = field(default_factory=list)
     missing_value_pct: float = 0.0
     class_distribution: dict[str, int] = field(default_factory=dict)
     class_imbalance_ratio: float = 1.0
@@ -74,6 +75,7 @@ class DatasetProfile:
             "columns": self.columns,
             "target_column": self.target_column,
             "feature_columns": self.feature_columns,
+            "drop_columns": self.drop_columns,
             "missing_value_pct": round(self.missing_value_pct, 2),
             "class_distribution": self.class_distribution,
             "class_imbalance_ratio": round(self.class_imbalance_ratio, 2),
@@ -186,13 +188,22 @@ def _column_type(series: pd.Series) -> str:
     return "other"
 
 
-def _find_target(df: pd.DataFrame) -> Optional[str]:
-    """Heuristic target-column detection."""
+def _find_target(df: pd.DataFrame, prompt: str = "", target_hint: Optional[str] = None) -> Optional[str]:
+    """Prompt-aware and heuristic target-column detection."""
+    cols_lower = {c.lower(): c for c in df.columns}
+    if target_hint and target_hint.lower() in cols_lower:
+        return cols_lower[target_hint.lower()]
+
+    if prompt:
+        from .intent_parser import match_column_in_prompt
+        explicit = match_column_in_prompt(prompt, list(df.columns))
+        if explicit:
+            return explicit
+
     priority = ["target", "label", "outcome", "class", "y", "diagnosis", "default",
                 "survived", "diabetic", "disease", "churn", "churned", "fraud",
                 "purchase", "converted", "conversion", "defaulted", "approved",
                 "readmitted", "readmission", "survival", "status", "result"]
-    cols_lower = {c.lower(): c for c in df.columns}
     for name in priority:
         if name in cols_lower:
             return cols_lower[name]
@@ -203,7 +214,14 @@ def _find_target(df: pd.DataFrame) -> Optional[str]:
     return None
 
 
-def profile_dataset(path: Path, source: str = "upload", log=print) -> DatasetProfile:
+def profile_dataset(
+    path: Path,
+    source: str = "upload",
+    prompt: str = "",
+    target_hint: Optional[str] = None,
+    drop_hints: Optional[list[str]] = None,
+    log=print,
+) -> DatasetProfile:
     """Inspect a dataset file and produce a structured DatasetProfile."""
     path = Path(path)
     notes: list[str] = []
@@ -277,17 +295,45 @@ def profile_dataset(path: Path, source: str = "upload", log=print) -> DatasetPro
         notes.append(f"{profile.near_duplicate_count} near-duplicate rows")
 
     if schema == "TABULAR_NUMERIC_CATEGORICAL":
-        target = _find_target(df)
+        nunique_map = {c: int(df[c].nunique(dropna=True)) for c in df.columns}
+        auto_target, auto_drops = target_hint, list(drop_hints or [])
+        if prompt and not auto_target:
+            from .intent_parser import extract_schema_targets
+            sample_rows = df.head(3).to_dict("records")
+            auto_target, model_drops, _ = extract_schema_targets(
+                prompt, profile.columns, sample_rows, nunique_map, len(df), log=log
+            )
+            for d in model_drops:
+                if d not in auto_drops:
+                    auto_drops.append(d)
+
+        target = _find_target(df, prompt=prompt, target_hint=auto_target)
+        drop_cols = [c for c in auto_drops if c in df.columns and c != target]
+        # Auto-drop obvious high-cardinality ID columns even without prompt
+        id_thresh = max(20, int(0.95 * max(len(df), 1)))
+        for c in df.columns:
+            cl = c.lower()
+            if c != target and c not in drop_cols and (cl in ("id", "uuid", "index") or cl.endswith(("id", "_id"))) and nunique_map.get(c, 0) >= id_thresh:
+                drop_cols.append(c)
+
         profile.target_column = target
-        profile.feature_columns = [c for c in df.columns if c != target]
+        profile.drop_columns = drop_cols
+        profile.feature_columns = [c for c in df.columns if c != target and c not in drop_cols]
+        if drop_cols:
+            notes.append(f"excluded ID/leakage columns: {drop_cols}")
         if target is not None:
-            dist = df[target].value_counts(dropna=False).to_dict()
-            profile.class_distribution = {str(k): int(v) for k, v in dist.items()}
-            if len(dist) >= 2:
-                vals = list(dist.values())
-                profile.class_imbalance_ratio = max(vals) / max(min(vals), 1)
-                if profile.class_imbalance_ratio > 3:
-                    notes.append(f"class imbalance ratio {profile.class_imbalance_ratio:.1f}:1")
+            is_continuous_reg = (
+                pd.api.types.is_float_dtype(df[target])
+                or (pd.api.types.is_numeric_dtype(df[target]) and df[target].nunique(dropna=True) > 20)
+            )
+            if not is_continuous_reg:
+                dist = df[target].value_counts(dropna=False).to_dict()
+                profile.class_distribution = {str(k): int(v) for k, v in dist.items()}
+                if len(dist) >= 2:
+                    vals = list(dist.values())
+                    profile.class_imbalance_ratio = max(vals) / max(min(vals), 1)
+                    if profile.class_imbalance_ratio > 3:
+                        notes.append(f"class imbalance ratio {profile.class_imbalance_ratio:.1f}:1")
         # token length of any text columns
         text_cols = [c for c, t in profile.columns.items() if t == "text"]
         if text_cols:
@@ -407,15 +453,22 @@ def clean_qa(df: pd.DataFrame, log=print) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
-def rebalance_tabular(df: pd.DataFrame, target: str, log=print) -> pd.DataFrame:
-    """Fix class imbalance: SMOTE if available, else stratified oversampling."""
+def rebalance_tabular(df: pd.DataFrame, target: str, log=print,
+                      task_type: Optional[str] = None) -> pd.DataFrame:
+    """Fix class imbalance for classification tasks (never oversample continuous regression)."""
     if target is None or df[target].nunique() < 2:
+        return df
+    if task_type == "regression":
+        return df
+    if pd.api.types.is_float_dtype(df[target]) or (
+        pd.api.types.is_numeric_dtype(df[target]) and df[target].nunique(dropna=True) > 20
+    ):
         return df
     counts = df[target].value_counts()
     if counts.max() / max(counts.min(), 1) <= 3:
         return df
     try:
-        from imblearn.over_sampling import SMOTE
+        from imblearn.over_sampling import SMOTE  # type: ignore[import-not-found]
         X = df.drop(columns=[target])
         y = df[target]
         X_res, y_res = SMOTE(random_state=42, sampling_strategy=1.0).fit_resample(X, y)
@@ -509,12 +562,13 @@ def split_dataset(df: pd.DataFrame, target: Optional[str], test_frac: float = 0.
 
 
 def save_splits(profile: DatasetProfile, df: pd.DataFrame, target: Optional[str],
-                job_dir: Path, log=print) -> None:
+                job_dir: Path, log=print, task_type: Optional[str] = None) -> None:
     """Run the full improvement pipeline and persist cleaned + split data."""
     if profile.schema == "TABULAR_NUMERIC_CATEGORICAL":
         df = clean_tabular(df, target, log)
-        df = rebalance_tabular(df, target, log)
+        # Split strictly BEFORE rebalancing so oversampled rows never leak into val/test
         train, val, test = split_dataset(df, target, log=log)
+        train = rebalance_tabular(train, target, log, task_type=task_type)
         _save_csv(profile, job_dir, train, val, test)
     elif profile.schema == "INSTRUCTION_QA":
         df = clean_qa(df, log)

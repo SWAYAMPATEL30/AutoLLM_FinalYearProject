@@ -18,7 +18,7 @@ from tokenizers import Tokenizer
 
 BASE = Path(__file__).resolve().parent
 META = json.loads((BASE / "model_meta.json").read_text(encoding="utf-8"))
-CFG = META["config"]
+CFG = META.get("config") or torch.load(BASE / "model.pt", map_location="cpu", weights_only=False)["config"]
 
 app = FastAPI(title=META.get("job_name", "AutoModel Scratch SLM"), version="1.0.0")
 

@@ -152,11 +152,12 @@ def run(job_dir: Path, profile, intent, hardware, log=print) -> TabularMLResult:
     candidates = _candidate_models(is_classification)
 
     # Cross-validation on the training set
-    cv_metric = "f1" if is_classification else "neg_root_mean_squared_error"
+    cv_metric = "f1_macro" if is_classification else "neg_root_mean_squared_error"
+    n_folds = max(2, min(5, int(y_train.value_counts().min()))) if is_classification else 5
     for name, model in candidates.items():
         pipe = Pipeline([("prep", preprocessor), ("model", model)])
         try:
-            scores = cross_val_score(pipe, X_train, y_train, cv=min(5, y_train.nunique()),
+            scores = cross_val_score(pipe, X_train, y_train, cv=n_folds,
                                      scoring=cv_metric, n_jobs=-1)
             result.cv_scores[name] = scores.tolist()
             log(f"[ml_tabular] CV {name}: {cv_metric}={scores.mean():.4f} (+/- {scores.std():.4f})")
@@ -222,12 +223,11 @@ def run(job_dir: Path, profile, intent, hardware, log=print) -> TabularMLResult:
         n_features = prep.transform(X_test).shape[1]
         # Map back: numeric cols keep names; one-hot expands categoricals
         names = list(num_cols)
-        for c in cat_cols:
-            cats = [str(x) for x in final.classes_[0]] if hasattr(final, "classes_") else []
-            # Use the onehot encoder's categories
+        if cat_cols:
             ohe = prep.named_transformers_["cat"].named_steps["onehot"]
-            for cat in ohe.categories_[cat_cols.index(c)]:
-                names.append(f"{c}={cat}")
+            for idx, c in enumerate(cat_cols):
+                for cat in ohe.categories_[idx]:
+                    names.append(f"{c}={cat}")
         if len(names) == n_features:
             for n, imp in zip(names, final.feature_importances_):
                 importances[str(n)] = round(float(imp), 4)

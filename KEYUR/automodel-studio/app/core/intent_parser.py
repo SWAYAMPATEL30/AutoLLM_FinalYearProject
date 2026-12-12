@@ -1,3 +1,4 @@
+
 """Context Understanding Engine — intent parsing with Qwen 2.5 + rule fallback.
 
 The Qwen 2.5 model runs in an isolated subprocess (llm_worker.py) so 100% of
@@ -18,14 +19,16 @@ from typing import Optional
 from pydantic import BaseModel, Field, field_validator
 
 from .config import CONTEXT_MODEL, test_mode
+from . import ollama_client
 
 TASK_TYPES = [
-    "classification", "regression", "instruction_qa", "chat",
-    "summarization", "code", "rag",
+    "classification", "regression", "clustering", "anomaly_detection",
+    "time_series", "instruction_qa", "chat", "summarization", "code", "rag",
 ]
 
 PARADIGMS = [
-    "auto", "classical_ml", "from_scratch", "qwen_lora", "rag", "cloud_handoff",
+    "auto", "classical_ml", "from_scratch", "qwen_lora", "rag",
+    "cloud_handoff", "autonomous_codegen",
 ]
 
 
@@ -40,7 +43,9 @@ class Intent(BaseModel):
     model_family: Optional[str] = None
     model_size_b: Optional[float] = None
     zero_training: bool = False
-    source: str = "rules"  # "qwen2.5" | "rules"
+    target_column: Optional[str] = None
+    drop_columns: list[str] = Field(default_factory=list)
+    source: str = "rules"  # "autollm-coder-3b" | "qwen2.5" | "rules"
 
     @field_validator("domain")
     @classmethod
@@ -144,6 +149,12 @@ def _extract_task(prompt: str, files: list[str]) -> str:
     ):
         return "rag"
     if any(f.lower().endswith((".csv", ".jsonl", ".json")) for f in files):
+        if any(k in low for k in ("cluster", "k-means", "kmeans", "dbscan", "segment")):
+            return "clustering"
+        if any(k in low for k in ("anomaly", "anomalies", "outlier", "isolation forest")):
+            return "anomaly_detection"
+        if any(k in low for k in ("time series", "time-series", "arima", "sarima")):
+            return "time_series"
         if any(k in low for k in _TASK_KEYWORDS["regression"]):
             return "regression"
         return "classification"
@@ -248,10 +259,165 @@ def _extract_json(text: str) -> Optional[dict]:
         return None
 
 
+def _norm_col(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def match_column_in_prompt(prompt: str, columns: list[str]) -> Optional[str]:
+    """Deterministic lookup of an uploaded column explicitly named in the user prompt."""
+    if not prompt or not columns:
+        return None
+    low = prompt.lower()
+    # Pass 1: exact word-boundary match (longest column name first)
+    for col in sorted(columns, key=len, reverse=True):
+        if len(col) <= 1:
+            continue
+        if re.search(rf"(?<![a-z0-9_]){re.escape(col.lower())}(?![a-z0-9_])", low):
+            return col
+    # Pass 2: normalized alphanumeric match (e.g. "item purchased" -> "ItemPurchased")
+    norm_prompt = _norm_col(prompt)
+    for col in sorted(columns, key=len, reverse=True):
+        nc = _norm_col(col)
+        if len(nc) >= 4 and nc in norm_prompt:
+            return col
+    return None
+
+
+def extract_schema_targets(
+    prompt: str,
+    columns: dict[str, str],
+    sample_rows: list[dict],
+    nunique_map: dict[str, int],
+    row_count: int,
+    log=print,
+) -> tuple[Optional[str], list[str], Optional[str]]:
+    """Use fine-tuned autollm-coder-3b (with deterministic fallback) to identify
+    target_column, drop_columns (IDs/leakage), and task_hint from prompt + CSV schema.
+    """
+    col_names = list(columns.keys())
+    col_lower = {c.lower(): c for c in col_names}
+    col_norm = {_norm_col(c): c for c in col_names}
+
+    target_col: Optional[str] = None
+    drop_cols: list[str] = []
+    task_hint: Optional[str] = None
+
+    force_rules = os.environ.get("AUTOMODEL_FORCE_RULES", "0") == "1"
+    if not force_rules and not test_mode() and ollama_client.is_ollama_available():
+        schema_lines = [
+            f"- {c} (type={t}, nunique={nunique_map.get(c, '?')})"
+            for c, t in columns.items()
+        ]
+        sys_msg = (
+            "You are AutoLLM Architect. Inspect the user prompt and dataset schema, then respond ONLY with a JSON object:\n"
+            '{"target_column": "<exact column name or null>", '
+            '"drop_columns": ["<ONLY row IDs/UUIDs to exclude>"], '
+            '"task_hint": "classification|regression|clustering|anomaly_detection|time_series"}\n'
+            "Rules:\n"
+            "- target_column MUST exactly match one of the provided column names (or null for unsupervised clustering/anomaly detection).\n"
+            "- If the user explicitly names a column to predict (e.g. ItemPurchased, arr_delay), use that exact column.\n"
+            "- drop_columns MUST ONLY contain unique row identifiers (like id, CustomerID, UserID, index) or columns the user explicitly asked to drop.\n"
+            "- NEVER put real predictive features (like year, month, dep_delay, distance, air_time, origin, dest, carrier, age, amount) in drop_columns."
+        )
+        user_msg = (
+            f"User prompt: {prompt}\n"
+            f"Total rows: {row_count}\n"
+            f"Columns:\n" + "\n".join(schema_lines) + "\n"
+            f"Sample rows: {json.dumps(sample_rows[:2], default=str)}"
+        )
+        raw = ollama_client.chat(
+            [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
+            temperature=0.1,
+            num_predict=220,
+            timeout=30,
+        )
+        parsed = ollama_client.extract_json(raw or "")
+        if parsed:
+            raw_t = parsed.get("target_column")
+            if isinstance(raw_t, str) and raw_t.strip():
+                cand = col_lower.get(raw_t.strip().lower()) or col_norm.get(_norm_col(raw_t))
+                if cand:
+                    target_col = cand
+            raw_drops = parsed.get("drop_columns") or []
+            low_prompt = prompt.lower()
+            id_thresh = max(20, int(0.90 * max(row_count, 1)))
+            if isinstance(raw_drops, list):
+                for dc in raw_drops:
+                    if isinstance(dc, str):
+                        cand = col_lower.get(dc.strip().lower()) or col_norm.get(_norm_col(dc))
+                        if not cand or cand == target_col or cand in drop_cols:
+                            continue
+                        cl = cand.lower()
+                        is_explicit_drop = bool(
+                            re.search(rf"\b(?:drop|exclude|remove|ignore|without)\b[^.\n]*\b{re.escape(cl)}\b", low_prompt)
+                        )
+                        is_id_name = cl in ("id", "uuid", "index", "unnamed: 0", "row_id") or cl.endswith(("_id", "id"))
+                        is_high_card_text = columns.get(cand) == "text" and nunique_map.get(cand, 0) >= id_thresh
+                        if is_explicit_drop or is_id_name or is_high_card_text:
+                            drop_cols.append(cand)
+            th = parsed.get("task_hint")
+            if isinstance(th, str) and th.strip() in (
+                "classification", "regression", "clustering", "anomaly_detection", "time_series"
+            ):
+                task_hint = th.strip()
+            log(f"[schema_grounding] {ollama_client.OLLAMA_MODEL} -> target={target_col} drop={drop_cols} task={task_hint}")
+
+    # Deterministic safety net: explicit column mentioned in prompt overrides fallback
+    prompt_match = match_column_in_prompt(prompt, col_names)
+    if target_col is None and prompt_match:
+        target_col = prompt_match
+        log(f"[schema_grounding] matched column in prompt -> target={target_col}")
+
+    # Auto-detect obvious high-cardinality ID columns not chosen as target
+    id_threshold = max(20, int(0.95 * max(row_count, 1)))
+    for c in col_names:
+        if c == target_col or c in drop_cols:
+            continue
+        cl = c.lower()
+        if (cl in ("id", "uuid", "index") or cl.endswith(("id", "_id"))) and nunique_map.get(c, 0) >= id_threshold:
+            drop_cols.append(c)
+
+    if target_col in drop_cols:
+        drop_cols = [c for c in drop_cols if c != target_col]
+
+    return target_col, drop_cols, task_hint
+
+
 def parse_intent(prompt: str, files: list[str], log=print) -> Intent:
-    """Parse user intent. Tries Qwen 2.5 (subprocess) first, falls back to rules."""
+    """Parse user intent. Tries Ollama (autollm-coder-3b), then Qwen 2.5 subprocess, then rules."""
     force_rules = os.environ.get("AUTOMODEL_FORCE_RULES", "0") == "1"
     if not force_rules:
+        # 1. Try fine-tuned local autollm-coder-3b via Ollama first (fast, GPU-backed)
+        if not test_mode() and ollama_client.is_ollama_available():
+            from .llm_worker import SYSTEM_PROMPT as WORKER_SYS
+            user_msg = f"User request: {prompt}\nUploaded files: {', '.join(files) if files else 'none'}"
+            resp = ollama_client.chat(
+                [{"role": "system", "content": WORKER_SYS}, {"role": "user", "content": user_msg}],
+                temperature=0.1,
+                num_predict=350,
+                timeout=45,
+            )
+            data = ollama_client.extract_json(resp or "")
+            if data:
+                try:
+                    intent = Intent(**{k: data.get(k) for k in data if k in Intent.model_fields})
+                    intent.source = ollama_client.OLLAMA_MODEL
+                    rule_size = _extract_size_mb(prompt)
+                    if rule_size is not None:
+                        intent.target_size_mb = rule_size
+                    elif intent.target_size_mb is not None and not _SIZE_RE.search(prompt):
+                        intent.target_size_mb = None
+                    rule_fam, rule_model_size = _extract_model(prompt)
+                    if rule_fam is None and rule_model_size is None:
+                        intent.model_family = None
+                        intent.model_size_b = None
+                    log(f"[intent] {intent.source} parsed: task={intent.task_type} domain={intent.domain} "
+                        f"paradigm={intent.paradigm_hint} size_mb={intent.target_size_mb}")
+                    return intent
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[intent] {ollama_client.OLLAMA_MODEL} output invalid ({exc}); falling back")
+
+        # 2. Fallback to isolated Qwen 2.5 subprocess
         timeout = 180 if test_mode() else 300
         log("[intent] Qwen 2.5 context engine: parsing in isolated subprocess...")
         raw = _run_llm_subprocess(prompt, files, timeout=timeout)

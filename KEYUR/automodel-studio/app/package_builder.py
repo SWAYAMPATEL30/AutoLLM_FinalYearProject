@@ -150,6 +150,33 @@ def main():
 if __name__ == "__main__":
     main()
 '''
+    elif track == "autonomous_codegen":
+        code = '''"""CLI runner for the exported Autonomous Code-Gen model."""
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+
+
+def main():
+    raw = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else "{}"
+    try:
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            payload = {"prompt": str(payload)}
+    except Exception:
+        payload = {"prompt": raw}
+    spec = importlib.util.spec_from_file_location("infer_custom", str(BASE / "infer_custom.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    print(json.dumps(mod.predict(payload), indent=2, default=str))
+
+
+if __name__ == "__main__":
+    main()
+'''
     else:
         # rag_pipeline's serve.py exposes _load_llm(); the other LLM tracks use _load().
         loader = "_load_llm" if track == "rag_pipeline" else "_load"
@@ -189,7 +216,7 @@ if __name__ == "__main__":
 
 
 def _write_index_html(export: Path, track: str) -> None:
-    endpoint = "/predict" if track == "classical_ml" else "/generate"
+    endpoint = "/predict" if track in ("classical_ml", "autonomous_codegen") else "/generate"
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -258,11 +285,14 @@ def _write_requirements(export: Path, track: str) -> None:
     elif track == "qwen_lora":
         reqs = ("fastapi>=0.110\nuvicorn[standard]>=0.27\npydantic>=2.0\n"
                 "torch>=2.2\ntransformers>=4.41\npeft>=0.11\nsafetensors>=0.4\n")
-    elif track == "from_scratch" and "scratch_slm" in track:
+    elif track == "from_scratch":
         reqs = "fastapi>=0.110\nuvicorn[standard]>=0.27\npydantic>=2.0\ntorch>=2.2\ntokenizers>=0.19\n"
     elif track == "rag_pipeline":
         reqs = ("fastapi>=0.110\nuvicorn[standard]>=0.27\npydantic>=2.0\n"
                 "torch>=2.2\ntransformers>=4.41\n")
+    elif track == "autonomous_codegen":
+        reqs = ("fastapi>=0.110\nuvicorn[standard]>=0.27\npandas>=2.0\n"
+                "scikit-learn>=1.3\nnumpy>=1.24\nscipy>=1.11\ntorch>=2.2\npydantic>=2.0\n")
     else:  # pure code
         reqs = "fastapi>=0.110\nuvicorn[standard]>=0.27\npydantic>=2.0\n"
     (export / "requirements.txt").write_text(reqs, encoding="utf-8")
@@ -351,6 +381,7 @@ def build_export(job_dir: Path, job_id: str, prompt: str, track: str, sub_mode: 
         "classical_ml": "serve_tabular.py.tpl",
         "qwen_lora": "serve_slm.py.tpl",
         "rag_pipeline": "serve_rag.py.tpl",
+        "autonomous_codegen": "serve_autonomous.py.tpl",
     }
     if track == "from_scratch":
         tpl = "serve_purecode.py.tpl" if sub_mode == "pure_code" else "serve_scratch.py.tpl"
@@ -374,8 +405,15 @@ def build_export(job_dir: Path, job_id: str, prompt: str, track: str, sub_mode: 
         meta.update({"base_model": artifacts.get("base_model"), "lora": artifacts.get("lora_config")})
     elif track == "rag_pipeline":
         meta.update({"model": artifacts.get("model")})
-    elif track == "from_scratch" and sub_mode == "scratch_slm":
+    elif track == "from_scratch" and sub_mode != "pure_code":
         meta.update({"config": artifacts.get("config"), "params_m": artifacts.get("params_m")})
+    elif track == "autonomous_codegen":
+        meta.update({
+            "codegen_model": artifacts.get("codegen_model"),
+            "target": artifacts.get("target_column"),
+            "features": artifacts.get("feature_columns", []),
+            "feature_types": artifacts.get("feature_types", {}),
+        })
     (export / "model_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
     # ---- weights + tokenizer/preprocessor ---------------------------------------
@@ -520,6 +558,8 @@ def _inference_payload(track: str, sub_mode: Optional[str], artifacts: dict) -> 
         if sample:
             features.update(sample)
         return "/predict", {"features": features}
+    if track == "autonomous_codegen":
+        return "/predict", {"features": artifacts.get("sample_features") or {"prompt": "test"}}
     if track == "rag_pipeline":
         return "/generate", {"prompt": artifacts.get("sample_question", "What does this document cover?")}
     if track == "from_scratch" and sub_mode == "pure_code":

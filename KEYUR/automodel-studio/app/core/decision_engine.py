@@ -17,7 +17,7 @@ from .analyzer import DatasetProfile
 from .hardware_calc import HardwareEstimate, is_feasible_local
 from .intent_parser import Intent
 
-TRACKS = ["classical_ml", "from_scratch", "qwen_lora", "rag_pipeline", "llm_cloud_handoff"]
+TRACKS = ["classical_ml", "from_scratch", "qwen_lora", "rag_pipeline", "llm_cloud_handoff", "autonomous_codegen"]
 
 
 @dataclass
@@ -53,11 +53,21 @@ def decide(intent: Intent, profile: Optional[DatasetProfile],
         "qwen_lora": "qwen_lora",
         "rag": "rag_pipeline",
         "cloud_handoff": "llm_cloud_handoff",
+        "autonomous_codegen": "autonomous_codegen",
     }
     if mode_override and mode_override in override_map:
         track = override_map[mode_override]
         reasons.append(f"user mode override: {mode_override}")
         return _finalize(track, intent, profile, hardware, reasons, log)
+
+    # ---- Autonomous Code-Gen: explicit or non-standard tasks (clustering / anomaly / forecasting) ----
+    if intent.paradigm_hint == "autonomous_codegen" or intent.task_type in (
+        "clustering", "anomaly_detection", "time_series"
+    ):
+        reasons.append(
+            f"autonomous code-gen + self-repair selected for task_type={intent.task_type}"
+        )
+        return _finalize("autonomous_codegen", intent, profile, hardware, reasons, log)
 
     # ---- Cloud handoff: user asked for a 7B+ LLM --------------------------
     if intent.model_size_b is not None and intent.model_size_b >= 7:
@@ -136,6 +146,9 @@ def _finalize(track: str, intent: Intent, profile: Optional[DatasetProfile],
         model_name = "Qwen2.5-RAG (BM25 + local embeddings, cited)"
     elif track == "llm_cloud_handoff":
         model_name = f"{intent.model_family or 'LLM'}-{int(intent.model_size_b or 8)}B QLoRA (cloud GPU)"
+    elif track == "autonomous_codegen":
+        from .ollama_client import OLLAMA_MODEL
+        model_name = f"Autonomous Code-Gen ({OLLAMA_MODEL} + Self-Repair)"
 
     feasible = True
     if track == "llm_cloud_handoff":

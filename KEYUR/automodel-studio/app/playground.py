@@ -48,8 +48,59 @@ def _tabular_model(job_id: str):
     return _CACHE[key]
 
 
+def _autonomous_infer(job_id: str):
+    key = f"auto:{job_id}"
+    with _LOCK:
+        if key not in _CACHE:
+            import importlib.util
+            infer_path = _export_dir(job_id) / "infer_custom.py"
+            spec = importlib.util.spec_from_file_location(f"infer_custom_{job_id}", str(infer_path))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if hasattr(mod, "_get_model"):
+                mod._get_model()
+            _CACHE[key] = mod
+    return _CACHE[key]
+
+
+def _coerce_autonomous_payload(meta: dict, payload: dict) -> dict:
+    data = dict(payload or {})
+    prompt = data.get("prompt")
+    if isinstance(prompt, str) and prompt.strip():
+        try:
+            parsed = json.loads(prompt)
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except Exception:  # noqa: BLE001
+            for k, v in re.findall(r"([A-Za-z0-9_%()]+)\s*[:=]\s*([^,;\n]+)", prompt):
+                v = v.strip()
+                try:
+                    data[k] = float(v) if "." in v else int(v)
+                except ValueError:
+                    data[k] = v
+    features = meta.get("features") or []
+    ftypes = meta.get("feature_types") or {}
+    if features:
+        for col in features:
+            if col not in data or data[col] is None:
+                data[col] = 0.0 if ftypes.get(col) == "numeric" else "unknown"
+    return data
+
+
+def predict_autonomous(job_id: str, payload: dict) -> dict:
+    meta = _meta(job_id)
+    mod = _autonomous_infer(job_id)
+    merged = _coerce_autonomous_payload(meta, payload)
+    out = mod.predict(merged)
+    if not isinstance(out, dict):
+        return {"prediction": out}
+    return out
+
+
 def predict_tabular(job_id: str, features: dict) -> dict:
     meta = _meta(job_id)
+    if meta.get("track") == "autonomous_codegen":
+        return predict_autonomous(job_id, features)
     model = _tabular_model(job_id)
     row = {}
     for col in meta["features"]:
@@ -253,15 +304,15 @@ def _scratch_state(job_id: str):
             model = MiniGPTFactory(ckpt["config"])
             model.load_state_dict(ckpt["state_dict"])
             model.eval()
-            _CACHE[key] = (model, tokenizer)
+            _CACHE[key] = (model, tokenizer, ckpt["config"])
     return _CACHE[key]
 
 
 def generate_scratch(job_id: str, prompt: str, max_new: int = 64) -> dict:
     import torch
-    model, tokenizer = _scratch_state(job_id)
+    model, tokenizer, ckpt_cfg = _scratch_state(job_id)
     meta = _meta(job_id)
-    cfg = meta["config"]
+    cfg = meta.get("config") or ckpt_cfg
     ids = torch.tensor([tokenizer.encode(prompt).ids[: cfg["seq_len"] // 2] or [0]])
     with torch.no_grad():
         t0 = time.perf_counter()
@@ -329,10 +380,15 @@ def dispatch_generate(job_id: str, prompt: str) -> dict:
         return generate_qwen(job_id, prompt)
     if track == "rag_pipeline":
         return generate_rag(job_id, prompt)
-    if track == "from_scratch" and sub == "scratch_slm":
+    if track == "from_scratch":
+        if sub == "pure_code":
+            return generate_purecode(job_id, prompt)
         return generate_scratch(job_id, prompt)
-    if track == "from_scratch" and sub == "pure_code":
-        return generate_purecode(job_id, prompt)
+    if track == "autonomous_codegen":
+        out = predict_autonomous(job_id, {"prompt": prompt})
+        if isinstance(out, dict) and "response" not in out:
+            out["response"] = json.dumps(out, indent=2, default=str)
+        return out
     return {"response": "this track has no /generate endpoint", "error": "unsupported"}
 
 

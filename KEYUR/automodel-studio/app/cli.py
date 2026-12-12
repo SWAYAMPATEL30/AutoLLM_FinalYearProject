@@ -97,7 +97,7 @@ def main() -> int:
     p_build.add_argument("--file", action="append", help="input file (repeatable)")
     p_build.add_argument("--mode", default=None,
                          choices=["auto", "classical_ml", "from_scratch", "qwen_lora",
-                                  "rag", "cloud_handoff"])
+                                  "rag", "cloud_handoff", "autonomous_codegen"])
     p_build.set_defaults(fn=cmd_build)
 
     p_list = sub.add_parser("list", help="list jobs")
