@@ -1,4 +1,4 @@
-FROM C:\Users\veer\Downloads\Qwen2.5-Coder-7B-Instruct.Q4_K_M.gguf
+FROM "C:\Users\veer\Downloads\autollm_coder_7b_v5.Q4_K_M.gguf"
 TEMPLATE """{{- if .System }}<|im_start|>system
 {{ .System }}<|im_end|>
 {{ end }}{{- range .Messages }}<|im_start|>{{ .Role }}
@@ -8,5 +8,5 @@ TEMPLATE """{{- if .System }}<|im_start|>system
 PARAMETER stop "<|im_start|>"
 PARAMETER stop "<|im_end|>"
 PARAMETER temperature 0.2
-PARAMETER num_ctx 4096
+PARAMETER num_ctx 8192
 

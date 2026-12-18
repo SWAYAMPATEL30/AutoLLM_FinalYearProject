@@ -444,3 +444,372 @@ class TestAutonomousCodeGen:
         with pytest.raises(RuntimeError, match="timed out after 600s"):
             autonomous_codegen.run(tmp_path / "job_timeout", prof, it, _hw(), prompt="predict y", log=lambda s: None)
         assert seen_timeouts == [600]
+
+    def test_wide_schema_compact_fact_sheet(self, tmp_path):
+        from app.tracks.autonomous_codegen import _build_contract_prompt, _build_fact_sheet
+
+        cols = {f"col_{i}": (i if i % 2 == 0 else f"cat_{i}") for i in range(80)}
+        cols["SalePrice"] = 200000
+        rows = [cols.copy() for _ in range(10)]
+        csv_path = tmp_path / "wide.csv"
+        pd.DataFrame(rows).to_csv(csv_path, index=False)
+
+        prof = profile_dataset(csv_path, prompt="predict SalePrice", log=lambda s: None)
+        it = parse_intent_rules("predict SalePrice", [str(csv_path)])
+        fact_json, _, meta = _build_fact_sheet("predict SalePrice", prof, it, _hw())
+        fact_obj = json.loads(fact_json)
+
+        assert len(fact_obj["sample_rows"]) == 1
+        assert "columns" not in fact_obj
+        assert len(meta["feature_columns"]) == 80
+        prompt_txt = _build_contract_prompt(fact_json, meta)
+        assert "NUM_COLS" in prompt_txt and "CAT_COLS" in prompt_txt
+        assert len(fact_json) < 3500
+        assert len(prompt_txt) < 8500
+
+    def test_iterative_optimization_keeps_best_model(self, tmp_path, monkeypatch):
+        from app.core import ollama_client
+        from app.tracks import autonomous_codegen
+
+        csv_path = tmp_path / "opt.csv"
+        pd.DataFrame({
+            "f1": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
+            "y": [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0],
+        }).to_csv(csv_path, index=False)
+        prof = profile_dataset(csv_path, prompt="predict continuous target y regression", log=lambda s: None)
+        it = parse_intent_rules("predict continuous target y regression", [str(csv_path)])
+        it.task_type = "regression"
+
+        def _reply(tag: str, r2_val: float, rmse_val: float) -> str:
+            return (
+                "```python\n"
+                "from sklearn.linear_model import Ridge\n"
+                "from sklearn.pipeline import Pipeline\n"
+                f"# {tag}\n"
+                "def build_and_train(train_df, val_df, feature_cols, target_col):\n"
+                "    pipe = Pipeline([('reg', Ridge())])\n"
+                "    pipe.fit(train_df[feature_cols], train_df[target_col])\n"
+                f"    return pipe, {{'r2': {r2_val}, 'rmse': {rmse_val}, 'mae': 1.0}}\n"
+                "```\n"
+            )
+
+        calls = iter([
+            _reply("iter_initial", 0.65, 10.0),
+            _reply("iter_round1_winner", 0.91, 2.0),
+            _reply("iter_round2_worse StackingRegressor", 0.40, 25.0),
+        ])
+        monkeypatch.setattr(ollama_client, "is_ollama_available", lambda: True)
+        monkeypatch.setattr(ollama_client, "chat", lambda *a, **kw: next(calls))
+
+        res = autonomous_codegen.run(
+            tmp_path / "job_opt", prof, it, _hw(),
+            prompt="predict y", improve_rounds=2, log=lambda s: None,
+        )
+        assert res.metrics["r2"] == 0.91
+        assert res.metrics["codegen_iterations"] == 3
+        assert [h["status"] for h in res.optimization_history] == ["improved", "kept_best"]
+        assert "iter_round1_winner" in Path(res.model_files["custom_model.py"]).read_text(encoding="utf-8")
+        assert (tmp_path / "job_opt" / "iterations" / "custom_model_iter0.py").exists()
+        assert (tmp_path / "job_opt" / "iterations" / "custom_model_iter1.py").exists()
+        assert (tmp_path / "job_opt" / "iterations" / "custom_model_iter2.py").exists()
+        info = autonomous_codegen._inspect_model_code(
+            "def engineer_features(df):\n    out = df.copy()\n    out['TotalSF'] = 1\n    return out\n"
+            "m = StackingRegressor([])"
+        )
+        assert info["models"] == ["StackingRegressor"] and info["features"] == ["TotalSF"]
+
+    def test_prompt_strategy_covers_stacking_and_all_tasks(self):
+        from app.tracks.autonomous_codegen import _build_optimize_prompt, _task_ml_strategy
+
+        clf_meta = {
+            "intent_task": "classification",
+            "row_count": 3000,
+            "class_imbalance_ratio": 5.0,
+            "numeric_columns": ["a", "b"],
+            "categorical_columns": ["c"],
+            "installed_packages": ["scikit-learn", "xgboost"],
+        }
+        clf_strat = _task_ml_strategy(clf_meta)
+        assert "StackingClassifier" in clf_strat and "class_weight='balanced'" in clf_strat and "xgboost" in clf_strat
+        assert "max_depth" in clf_strat and "min_samples_leaf" in clf_strat
+
+        reg_strat = _task_ml_strategy({**clf_meta, "intent_task": "regression"})
+        assert "StackingRegressor" in reg_strat and "TransformedTargetRegressor" in reg_strat and "l2_regularization" in reg_strat
+
+        clu_strat = _task_ml_strategy({**clf_meta, "intent_task": "clustering"})
+        assert "KMeans" in clu_strat and "GaussianMixture" in clu_strat and "silhouette_score" in clu_strat
+
+        opt_p = _build_optimize_prompt("predict y", clf_meta, "def build_and_train(): pass", {"f1": 0.8}, 2, 2)
+        assert "Stacking" in opt_p and "train_score" in opt_p
+
+    def test_diag_hint_resolves_sklearn_imports_and_pipeline_bugs(self):
+        from app.tracks.autonomous_codegen import _build_contract_prompt, _diag_hint
+
+        h_name = _diag_hint("NameError: name 'HistGradientBoostingRegressor' is not defined")
+        assert "from sklearn.ensemble import HistGradientBoostingRegressor" in h_name
+        assert "never `import HistGradientBoostingRegressor`" in h_name
+
+        h_mod = _diag_hint("ModuleNotFoundError: No module named 'HistGradientBoostingRegressor'")
+        assert "from sklearn.ensemble import HistGradientBoostingRegressor" in h_mod
+
+        h_pipe = _diag_hint("TypeError: 'Bunch' object does not support item assignment: pipe.named_steps['model'] = reg")
+        assert "fresh `pipe = Pipeline" in h_pipe
+
+        p_reg = _build_contract_prompt("{}", {"intent_task": "regression", "numeric_columns": ["a"], "categorical_columns": []})
+        assert "from sklearn.ensemble import RandomForestRegressor" in p_reg
+        assert "HistGradientBoostingRegressor" in p_reg
+
+    def test_ast_missing_imports_and_same_error_retry_counter(self, tmp_path, monkeypatch):
+        from app.core import ollama_client
+        from app.tracks import autonomous_codegen
+
+        # 1. AST scanner flags ALL missing imports in one shot
+        bad_code = (
+            "def build_and_train(train_df, val_df, feature_cols, target_col):\n"
+            "    models = [SVR(), Ridge(), ElasticNet(), TransformedTargetRegressor(regressor=Ridge())]\n"
+            "    return models\n"
+        )
+        hint = autonomous_codegen._diag_hint("NameError: name 'SVR' is not defined", bad_code)
+        for imp in (
+            "from sklearn.svm import SVR",
+            "from sklearn.linear_model import Ridge",
+            "from sklearn.linear_model import ElasticNet",
+            "from sklearn.compose import TransformedTargetRegressor",
+        ):
+            assert imp in hint
+
+        # 2. Retry limit counts REPEATED identical errors, NOT distinct progressing errors
+        csv_path = tmp_path / "retry.csv"
+        pd.DataFrame({"f1": [0.1, 0.2, 0.8, 0.9, 0.15, 0.85], "label": [0, 0, 1, 1, 0, 1]}).to_csv(csv_path, index=False)
+        prof = profile_dataset(csv_path, prompt="predict label", log=lambda s: None)
+        it = parse_intent_rules("predict label", [str(csv_path)])
+
+        def _err_reply(err_stmt: str) -> str:
+            return (
+                "```python\n"
+                "def build_and_train(train_df, val_df, feature_cols, target_col):\n"
+                f"    {err_stmt}\n"
+                "```\n"
+            )
+
+        ok_reply = (
+            "```python\n"
+            "from sklearn.linear_model import LogisticRegression\n"
+            "def build_and_train(train_df, val_df, feature_cols, target_col):\n"
+            "    clf = LogisticRegression().fit(train_df[feature_cols], train_df[target_col])\n"
+            "    return clf, {'accuracy': float(clf.score(val_df[feature_cols], val_df[target_col])), 'f1': 1.0}\n"
+            "```\n"
+        )
+        # 3 distinct errors followed by success must pass even with max_attempts=2!
+        calls = iter([
+            _err_reply("raise NameError(\"name 'SVR' is not defined\")"),
+            _err_reply("raise NameError(\"name 'Ridge' is not defined\")"),
+            _err_reply("raise NameError(\"name 'ElasticNet' is not defined\")"),
+            ok_reply,
+        ])
+        monkeypatch.setattr(ollama_client, "is_ollama_available", lambda: True)
+        monkeypatch.setattr(ollama_client, "chat", lambda *a, **kw: next(calls))
+
+        res = autonomous_codegen.run(
+            tmp_path / "job_distinct", prof, it, _hw(),
+            prompt="predict label", max_attempts=2, improve_rounds=0, log=lambda s: None,
+        )
+        assert res.attempts == 4 and res.repaired is True
+
+        # Repeating the SAME error twice must fail at step 2 when max_attempts=2
+        same_calls = iter([
+            _err_reply("raise ValueError('identical persistent failure')"),
+            _err_reply("raise ValueError('identical persistent failure')"),
+        ])
+        monkeypatch.setattr(ollama_client, "chat", lambda *a, **kw: next(same_calls))
+        with pytest.raises(RuntimeError, match="2 repeated attempts"):
+            autonomous_codegen.run(
+                tmp_path / "job_repeat", prof, it, _hw(),
+                prompt="predict label", max_attempts=2, improve_rounds=0, log=lambda s: None,
+            )
+
+    def test_verified_imports_and_optimize_inline_repair(self, tmp_path, monkeypatch):
+        from app.core import ollama_client
+        from app.tracks import autonomous_codegen
+
+        clf_imp = autonomous_codegen._verified_import_block("classification", ["xgboost", "lightgbm"])
+        for sym in ("SVC", "MLPClassifier", "KNeighborsClassifier", "XGBClassifier", "LGBMClassifier", "StackingClassifier"):
+            assert sym in clf_imp
+
+        reg_imp = autonomous_codegen._verified_import_block("regression", ["xgboost", "lightgbm"])
+        for sym in ("SVR", "MLPRegressor", "KNeighborsRegressor", "XGBRegressor", "LGBMRegressor", "StackingRegressor"):
+            assert sym in reg_imp
+
+        assert "does NOT accept `subsample`" in autonomous_codegen._diag_hint(
+            "TypeError: HistGradientBoostingClassifier.__init__() got an unexpected keyword argument 'subsample'"
+        )
+
+        # Inline repair rescues an optimization round that initially fails with NameError: SVC
+        csv_path = tmp_path / "opt_repair.csv"
+        pd.DataFrame({"f1": [0.1, 0.2, 0.8, 0.9, 0.15, 0.85], "label": [0, 0, 1, 1, 0, 1]}).to_csv(csv_path, index=False)
+        prof = profile_dataset(csv_path, prompt="predict label", log=lambda s: None)
+        it = parse_intent_rules("predict label", [str(csv_path)])
+
+        iter0_ok = (
+            "```python\n"
+            "from sklearn.linear_model import LogisticRegression\n"
+            "def build_and_train(train_df, val_df, feature_cols, target_col):\n"
+            "    clf = LogisticRegression().fit(train_df[feature_cols], train_df[target_col])\n"
+            "    return clf, {'accuracy': 0.70, 'f1': 0.70}\n"
+            "```\n"
+        )
+        iter1_broken = (
+            "```python\n"
+            "def build_and_train(train_df, val_df, feature_cols, target_col):\n"
+            "    clf = SVC(probability=True).fit(train_df[feature_cols], train_df[target_col])\n"
+            "    return clf, {'accuracy': 0.90, 'f1': 0.90}\n"
+            "```\n"
+        )
+        iter1_fixed = (
+            "```python\n"
+            "from sklearn.svm import SVC\n"
+            "def build_and_train(train_df, val_df, feature_cols, target_col):\n"
+            "    clf = SVC(probability=True).fit(train_df[feature_cols], train_df[target_col])\n"
+            "    return clf, {'accuracy': 0.90, 'f1': 0.90}\n"
+            "```\n"
+        )
+        calls = iter([iter0_ok, iter1_broken, iter1_fixed])
+        monkeypatch.setattr(ollama_client, "is_ollama_available", lambda: True)
+        monkeypatch.setattr(ollama_client, "chat", lambda *a, **kw: next(calls))
+
+        res = autonomous_codegen.run(
+            tmp_path / "job_opt_fix", prof, it, _hw(),
+            prompt="predict label", improve_rounds=1, log=lambda s: None,
+        )
+        assert res.metrics["accuracy"] == 0.90
+        assert res.optimization_history[0]["status"] == "improved"
+
+        # Verbatim echo in optimize round triggers correction nudge & skips redundant execution if unchanged
+        echo_calls = iter([iter0_ok, iter0_ok, iter0_ok])
+        monkeypatch.setattr(ollama_client, "chat", lambda *a, **kw: next(echo_calls))
+        res_echo = autonomous_codegen.run(
+            tmp_path / "job_opt_echo", prof, it, _hw(),
+            prompt="predict label", improve_rounds=1, log=lambda s: None,
+        )
+        assert res_echo.optimization_history[0]["status"] == "unchanged"
+
+    def test_llama_server_routing_and_ollama_fallback(self, monkeypatch):
+        import urllib.request
+        from app.core import ollama_client
+
+        class _Resp:
+            def __init__(self, body: dict):
+                self.status = 200
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        seen_urls = []
+
+        def fake_urlopen(req, timeout=0):
+            url = req.full_url
+            seen_urls.append(url)
+            if url.endswith("/health"):
+                return _Resp({"status": "ok"})
+            if url.endswith("/v1/chat/completions"):
+                return _Resp({"choices": [{"message": {"content": "from_llama_server"}}]})
+            if url.endswith("/api/chat"):
+                return _Resp({"message": {"content": "from_ollama"}})
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        assert ollama_client.is_ollama_available() is True
+        assert ollama_client.chat([{"role": "user", "content": "hi"}]) == "from_llama_server"
+        assert any(u.endswith("/v1/chat/completions") for u in seen_urls)
+
+        # When llama-server is down, fall back seamlessly to Ollama /api/chat
+        seen_urls.clear()
+        monkeypatch.setattr(ollama_client, "_is_llama_server_available", lambda *a, **kw: False)
+        assert ollama_client.chat([{"role": "user", "content": "hi"}]) == "from_ollama"
+        assert seen_urls == [f"{ollama_client.OLLAMA_URL}/api/chat"]
+
+    def test_v4_diag_hints_and_stdout_candidate_error_capture(self, tmp_path):
+        from app.tracks import autonomous_codegen
+
+        imports = autonomous_codegen._verified_import_block("classification")
+        assert "import numpy as np" in imports
+        assert "import pandas as pd" in imports
+
+        hint_cf = autonomous_codegen._diag_hint(
+            "AttributeError: 'float' object has no attribute 'dtype'",
+            code="x = out['a'].combine_first(0.0)",
+        )
+        assert ".fillna(0.0)" in hint_cf
+        assert "combine_first" in hint_cf
+
+        hint_all = autonomous_codegen._diag_hint(
+            "ValueError: All candidate estimators failed",
+            code="y = pd.to_numeric(train_df[target_col], errors='coerce').fillna(0.0)",
+            task_type="classification",
+        )
+        assert "pd.to_numeric" in hint_all
+        assert "best_pipe" in hint_all
+
+        hint_str = autonomous_codegen._diag_hint(
+            "AttributeError: 'str' object has no attribute 'predict'",
+            code="best_pipe = 'Ridge'",
+        )
+        assert "fitted `Pipeline`" in hint_str
+
+        hint_cw = autonomous_codegen._diag_hint(
+            "TypeError: GradientBoostingClassifier.__init__() got an unexpected keyword argument 'class_weight'"
+        )
+        assert "do NOT accept `class_weight`" in hint_cw
+
+        # Deterministic missing-import injection rescues missing sklearn symbols (e.g. KNeighborsClassifier) on Attempt 1
+        src_missing = (
+            '"""Docstring."""\n'
+            "from __future__ import annotations\n"
+            "def build_and_train(train_df, val_df, feature_cols, target_col):\n"
+            "    m1 = KNeighborsClassifier(n_neighbors=5)\n"
+            "    m2 = GradientBoostingClassifier(random_state=42)\n"
+            "    _ = accuracy_score([1], [1]) + f1_score([1], [1])\n"
+            "    return m1, {'accuracy': 1.0, 'f1': 1.0}\n"
+        )
+        patched_src, injected = autonomous_codegen._inject_missing_known_imports(src_missing)
+        assert "from sklearn.neighbors import KNeighborsClassifier" in injected
+        assert "from sklearn.ensemble import GradientBoostingClassifier" in injected
+        assert "from sklearn.metrics import accuracy_score" in injected
+        assert "from sklearn.metrics import f1_score" in injected
+        assert patched_src.index("from __future__ import annotations") < patched_src.index("from sklearn.neighbors import KNeighborsClassifier")
+        compile(patched_src, "<patched>", "exec")
+
+        # Truncated SyntaxError triggers concise codegen hint and generation cap >= 3500 tokens
+        hint_trunc = autonomous_codegen._diag_hint("SyntaxError: '{' was never closed")
+        assert "truncated mid-statement" in hint_trunc
+        assert autonomous_codegen._CODEGEN_MAX_TOKENS >= 3500
+
+        # Verify _execute_and_verify surfaces [candidate] skipped stdout lines alongside stderr traceback
+        art_dir = tmp_path / "artifacts"
+        art_dir.mkdir(parents=True, exist_ok=True)
+        custom_path = art_dir / "custom_model.py"
+        train_path = tmp_path / "train_custom.py"
+        infer_path = art_dir / "infer_custom.py"
+        metrics_path = art_dir / "metrics.json"
+        custom_code = "def build_and_train(train_df, val_df, feature_cols, target_col):\n    return None, {}\n"
+        train_path.write_text(
+            "import sys\n"
+            "print(\"[candidate] LR: skipped ('float' object has no attribute 'dtype')\")\n"
+            "raise ValueError('All candidate estimators failed')\n",
+            encoding="utf-8",
+        )
+        ok, _, _, _, err = autonomous_codegen._execute_and_verify(
+            custom_code, custom_path, train_path, infer_path, metrics_path,
+            tmp_path, art_dir, {}, "attempt 1", log=lambda s: None,
+        )
+        assert not ok
+        assert "Candidate errors from stdout:" in err
+        assert "'float' object has no attribute 'dtype'" in err
+        assert "All candidate estimators failed" in err
